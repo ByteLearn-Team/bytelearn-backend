@@ -774,6 +774,101 @@ def student_statistics(
     return get_student_statistics(uid, db)
 
 
+@app.get("/students/{student_id}/mock_history")
+def student_mock_history(
+    student_id: int,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    """Return full mock-test history persisted in PostgreSQL (quiz_papers)."""
+    if uid != student_id:
+        raise HTTPException(status_code=403, detail="Account mismatch.")
+
+    papers = (
+        db.query(QuizPaper)
+        .filter(QuizPaper.uid == uid, QuizPaper.answers.isnot(None))
+        .order_by(QuizPaper.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    results = []
+    for paper in papers:
+        try:
+            items = json.loads(paper.items)
+            user_ans = json.loads(paper.answers)
+        except ValueError:
+            continue
+        if not items or len(items) != len(user_ans):
+            continue
+        # Only include multi-chapter mock tests (single-chapter quizzes live under Chapter Quizzes).
+        chapter_ids = {it.get("chapter_id") for it in items if it.get("chapter_id") is not None}
+        if len(chapter_ids) <= 1:
+            continue
+
+        correct = 0
+        wrong = 0
+        unanswered = 0
+        chapter_wise: dict[str, dict[str, int]] = {}
+        answers_out = []
+        for it, ans in zip(items, user_ans):
+            c_idx = "ABCD".index(it["correct_answer"])
+            is_right = ans is not None and ans == c_idx
+            if ans is None:
+                unanswered += 1
+            elif is_right:
+                correct += 1
+            else:
+                wrong += 1
+            cname = it.get("chapter_name") or "Mixed"
+            bucket = chapter_wise.setdefault(cname, {"correct": 0, "total": 0})
+            bucket["total"] += 1
+            if is_right:
+                bucket["correct"] += 1
+            answers_out.append(
+                {
+                    "question": it.get("question", ""),
+                    "userAnswer": ans,
+                    "correctAnswer": c_idx,
+                    "isCorrect": is_right,
+                    "chapter": cname,
+                }
+            )
+
+        total = len(items)
+        max_marks = 4 * total
+        marks = 4 * correct - wrong
+        score_pct = round(100.0 * correct / total)
+        ch_classes = set()
+        _ensure_curriculum_cache(db)
+        for cid in chapter_ids:
+            meta = _CHAPTER_BY_ID.get(cid)
+            if meta:
+                ch_classes.add(meta.get("class_id"))
+        test_type = (
+            "class11"
+            if ch_classes == {1}
+            else ("class12" if ch_classes == {2} else "mixed")
+        )
+        results.append(
+            {
+                "id": int(paper.created_at * 1000),
+                "date": datetime.utcfromtimestamp(paper.created_at).isoformat() + "Z",
+                "testType": test_type,
+                "score": score_pct,
+                "marksObtained": marks,
+                "maxMarks": max_marks,
+                "correctCount": correct,
+                "wrongCount": wrong,
+                "totalQuestions": total,
+                "unansweredCount": unanswered,
+                "timeTaken": 0,
+                "chapterWiseScore": chapter_wise,
+                "answers": answers_out,
+            }
+        )
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Committed revision guides (all 79 chapters — zero PDF dependency)
 # ---------------------------------------------------------------------------
