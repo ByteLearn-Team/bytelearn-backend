@@ -93,6 +93,7 @@ class Chapter(Base):  # Represents a chapter inside a subject
     __tablename__ = "chapters"
 
     chapter_id = Column(Integer, primary_key=True, autoincrement=True)  # Unique ID for chapter
+    chapter_number = Column(Integer)
     chapter_name = Column(String(80), nullable=False)  # Name of chapter
     subject_id = Column(Integer, ForeignKey("subjects.subject_id"))  # Which subject this chapter belongs to
     
@@ -283,3 +284,184 @@ class Progress(Base):  # Helps track how a student is learning
     quiz = relationship("Quiz", back_populates="progress")
     doubt = relationship("Doubt", back_populates="progress")
     chapter = relationship("Chapter", back_populates="progress")
+
+
+# =======================
+# Document Table (For RAG - stores uploaded content)
+# =======================
+
+class Document(Base):
+    """Stores learning materials that are indexed in vector database"""
+    __tablename__ = "documents"
+
+    document_id = Column(Integer, primary_key=True, autoincrement=True)
+    title = Column(String(255), nullable=False)
+    content = Column(Text, nullable=False)  # The actual text content
+    document_type = Column(String(50), nullable=False)  # pdf, text, notes, etc.
+    
+    # Foreign keys for organization
+    subject_id = Column(Integer, ForeignKey("subjects.subject_id"), nullable=True)
+    chapter_id = Column(Integer, ForeignKey("chapters.chapter_id"), nullable=True)
+    class_id = Column(Integer, ForeignKey("classes.class_id"), nullable=True)
+    
+    # Vector DB reference
+    vector_id = Column(String(100), nullable=True)  # UUID from Qdrant
+    
+    # Metadata
+    uploaded_by = Column(Integer, nullable=True)  # Admin/teacher ID
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    is_active = Column(Boolean, default=True)
+    
+    # Relationships
+    subject = relationship("Subject")
+    chapter = relationship("Chapter")
+
+
+# =======================
+# AIDoubt Table (AI-generated doubt responses using RAG)
+# =======================
+
+class AIDoubt(Base):
+    """Stores AI-generated responses to student doubts"""
+    __tablename__ = "ai_doubts"
+
+    ai_doubt_id = Column(Integer, primary_key=True, autoincrement=True)
+    question = Column(Text, nullable=False)
+    ai_response = Column(Text, nullable=False)
+    confidence_score = Column(Numeric(3, 2), nullable=True)  # 0.00 to 1.00
+    
+    # References
+    student_id = Column(Integer, ForeignKey("students.student_id"))
+    subject_id = Column(Integer, ForeignKey("subjects.subject_id"), nullable=True)
+    chapter_id = Column(Integer, ForeignKey("chapters.chapter_id"), nullable=True)
+    
+    # Feedback
+    helpful = Column(Boolean, nullable=True)  # Student feedback
+    feedback_text = Column(Text, nullable=True)
+    
+    # Metadata
+    created_at = Column(DateTime, default=datetime.utcnow)
+    sources_used = Column(Text, nullable=True)  # JSON string of source doc IDs
+    
+    # Relationships
+    student = relationship("Student")
+    subject = relationship("Subject")
+    chapter = relationship("Chapter")
+
+
+# =======================
+# GeneratedQuiz Table (AI-generated quizzes using RAG)
+# =======================
+
+class GeneratedQuiz(Base):
+    """Stores AI-generated quiz metadata"""
+    __tablename__ = "generated_quizzes"
+
+    generated_quiz_id = Column(Integer, primary_key=True, autoincrement=True)
+    title = Column(String(255), nullable=False)
+    topic = Column(String(255), nullable=False)
+    difficulty = Column(String(20), nullable=False)  # easy, medium, hard
+    
+    # References
+    subject_id = Column(Integer, ForeignKey("subjects.subject_id"), nullable=True)
+    chapter_id = Column(Integer, ForeignKey("chapters.chapter_id"), nullable=True)
+    class_id = Column(Integer, ForeignKey("classes.class_id"), nullable=True)
+    
+    # Metadata
+    created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(String(50), default="AI")  # AI or admin
+    num_questions = Column(Integer, nullable=False)
+    is_active = Column(Boolean, default=True)
+    
+    # Relationships
+    subject = relationship("Subject")
+    chapter = relationship("Chapter")
+    questions = relationship("GeneratedQuestion", back_populates="quiz")
+    attempts = relationship("QuizAttempt", back_populates="generated_quiz")
+
+
+# =======================
+# GeneratedQuestion Table (Questions from AI)
+# =======================
+
+class GeneratedQuestion(Base):
+    """Individual questions in AI-generated quizzes"""
+    __tablename__ = "generated_questions"
+
+    question_id = Column(Integer, primary_key=True, autoincrement=True)
+    question_text = Column(Text, nullable=False)
+    
+    # Multiple choice options (stored as JSON or separate columns)
+    option_a = Column(Text, nullable=False)
+    option_b = Column(Text, nullable=False)
+    option_c = Column(Text, nullable=False)
+    option_d = Column(Text, nullable=False)
+    
+    correct_answer = Column(String(1), nullable=False)  # A, B, C, or D
+    explanation = Column(Text, nullable=True)
+    
+    # Reference
+    generated_quiz_id = Column(Integer, ForeignKey("generated_quizzes.generated_quiz_id"))
+    
+    # Metadata
+    difficulty = Column(String(20), nullable=True)
+    topic = Column(String(255), nullable=True)
+    
+    # Relationships
+    quiz = relationship("GeneratedQuiz", back_populates="questions")
+
+
+# =======================
+# QuizAttempt Table (Student attempts at generated quizzes)
+# =======================
+
+class QuizAttempt(Base):
+    """Records student attempts at AI-generated quizzes"""
+    __tablename__ = "quiz_attempts"
+
+    attempt_id = Column(Integer, primary_key=True, autoincrement=True)
+    
+    # References
+    student_id = Column(Integer, ForeignKey("students.student_id"))
+    generated_quiz_id = Column(Integer, ForeignKey("generated_quizzes.generated_quiz_id"))
+    
+    # Attempt data
+    started_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    score = Column(Numeric(5, 2), nullable=True)
+    total_questions = Column(Integer, nullable=False)
+    correct_answers = Column(Integer, nullable=True)
+    
+    # Status
+    is_completed = Column(Boolean, default=False)
+    time_taken = Column(Integer, nullable=True)  # seconds
+    
+    # Relationships
+    student = relationship("Student")
+    generated_quiz = relationship("GeneratedQuiz", back_populates="attempts")
+    answers = relationship("QuizAnswer", back_populates="attempt")
+
+
+# =======================
+# QuizAnswer Table (Individual answers in quiz attempts)
+# =======================
+
+class QuizAnswer(Base):
+    """Records individual answers in quiz attempts"""
+    __tablename__ = "quiz_answers"
+
+    answer_id = Column(Integer, primary_key=True, autoincrement=True)
+    
+    # References
+    attempt_id = Column(Integer, ForeignKey("quiz_attempts.attempt_id"))
+    question_id = Column(Integer, ForeignKey("generated_questions.question_id"))
+    
+    # Answer data
+    selected_answer = Column(String(1), nullable=False)  # A, B, C, or D
+    is_correct = Column(Boolean, nullable=False)
+    time_taken = Column(Integer, nullable=True)  # seconds for this question
+    
+    # Relationships
+    attempt = relationship("QuizAttempt", back_populates="answers")
+    question = relationship("GeneratedQuestion")
