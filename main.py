@@ -14,6 +14,7 @@ import re
 import secrets
 import smtplib
 import ssl
+import threading
 import time
 
 import bcrypt
@@ -30,6 +31,28 @@ from database import Base, IS_POSTGRES, STATE, engine, get_db
 from student_stats import get_student_statistics
 
 BASE_DIR = Path(__file__).resolve().parent
+
+# ---------------------------------------------------------------------------
+# Fast in-memory caches (keeps immutable NCERT study content instant on Render)
+# ---------------------------------------------------------------------------
+_CACHE_LOCK = threading.Lock()
+_CLASSES_CACHE: list[dict] | None = None
+_SUBJECTS_CACHE: list[dict] | None = None
+_CHAPTERS_CACHE: list[dict] | None = None
+_CHAPTER_BY_ID: dict[int, dict] = {}
+_SUMMARIES_CACHE: dict[int, list[dict]] = {}
+_FLASHCARDS_CACHE: dict[int, list[dict]] = {}
+_CHUNKS_CACHE: dict[int, list[dict]] = {}
+# Short-lived session cache (token_hash -> (uid, session_expires, cache_until))
+_SESSION_CACHE: dict[str, tuple[int, float, float]] = {}
+# In-memory rate limits (bucket -> (window_start, hits))
+_RATE_MEM: dict[str, tuple[float, int]] = {}
+# Keep-alive HTTP client for Groq & webhook calls (avoids repeated TLS handshakes)
+_HTTP = httpx.Client(
+    timeout=25.0,
+    follow_redirects=True,
+    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -132,9 +155,13 @@ def root():
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     try:
-        db.execute(text("SELECT 1"))
-        students_count = db.query(func.count(models.Student.student_id)).scalar()
-        chapters_count = db.query(func.count(models.Chapter.chapter_id)).scalar()
+        chapters_count, students_count = db.execute(
+            text(
+                "SELECT "
+                "(SELECT COUNT(*) FROM chapters), "
+                "(SELECT COUNT(*) FROM students)"
+            )
+        ).fetchone()
         return {
             "status": "ok",
             "database": "postgresql" if IS_POSTGRES else "sqlite",
@@ -187,18 +214,15 @@ def _clear_cookie(response: Response, request: Request, key: str):
 
 def _rate_limit(db: Session, bucket: str, max_hits: int, period_seconds: int):
     now = time.time()
-    row = db.query(RateLimit).filter_by(bucket=bucket).first()
-    if not row or row.start <= now - period_seconds:
-        if row:
-            row.start = now
-            row.hits = 1
-        else:
-            db.add(RateLimit(bucket=bucket, start=now, hits=1))
-        db.commit()
-        return
-    row.hits += 1
-    db.commit()
-    if row.hits > max_hits:
+    with _CACHE_LOCK:
+        entry = _RATE_MEM.get(bucket)
+        if not entry or entry[0] <= now - period_seconds:
+            _RATE_MEM[bucket] = (now, 1)
+            return
+        start, hits = entry
+        hits += 1
+        _RATE_MEM[bucket] = (start, hits)
+    if hits > max_hits:
         raise HTTPException(status_code=429, detail="Too many requests. Try again later.")
 
 
@@ -252,8 +276,8 @@ def _mail_mode() -> str:
 
 
 def _clear_rate_limit(db: Session, bucket: str):
-    db.query(RateLimit).filter_by(bucket=bucket).delete()
-    db.commit()
+    with _CACHE_LOCK:
+        _RATE_MEM.pop(bucket, None)
 
 
 def _deliver_otp(email: str, code: str, purpose: str):
@@ -338,12 +362,13 @@ def _deliver_otp(email: str, code: str, purpose: str):
         if secret:
             payload["secret"] = secret
         try:
-            res = httpx.post(webhook_url, json=payload, follow_redirects=True, timeout=15.0)
-            if res.status_code >= 400:
-                print(f"[MAIL] Webhook HTTP {res.status_code}", flush=True)
+            res = _HTTP.post(webhook_url, json=payload, timeout=15.0)
+            body = res.text.strip().lower()
+            if res.status_code >= 400 or body != "ok":
+                print(f"[MAIL] Webhook HTTP {res.status_code}: {body[:120]}", flush=True)
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Email webhook failed (HTTP {res.status_code}).",
+                    detail=f"Email webhook rejected request (HTTP {res.status_code}, {body[:40] or 'empty'}).",
                 )
             return
         except HTTPException:
@@ -455,13 +480,20 @@ def current_uid(request: Request, db: Session = Depends(get_db)) -> int:
     raw_token = request.cookies.get("session", "")
     if not raw_token:
         raise HTTPException(status_code=401, detail="Please sign in again.")
+    token_hash = _digest(raw_token)
+    now = time.time()
+    cached = _SESSION_CACHE.get(token_hash)
+    if cached and cached[2] > now and cached[1] > now:
+        return cached[0]
     row = (
         db.query(AuthSession)
-        .filter(AuthSession.token == _digest(raw_token), AuthSession.expires > time.time())
+        .filter(AuthSession.token == token_hash, AuthSession.expires > now)
         .first()
     )
     if not row:
+        _SESSION_CACHE.pop(token_hash, None)
         raise HTTPException(status_code=401, detail="Please sign in again.")
+    _SESSION_CACHE[token_hash] = (row.uid, row.expires, now + 60.0)
     return row.uid
 
 
@@ -652,6 +684,9 @@ def reset_password(
     user.password_hash = new_hash
     db.query(AuthSession).filter_by(uid=user.student_id).delete()
     db.commit()
+    with _CACHE_LOCK:
+        for tok in [k for k, v in _SESSION_CACHE.items() if v[0] == user.student_id]:
+            _SESSION_CACHE.pop(tok, None)
     _clear_cookie(response, request, "reset")
     return {"message": "Password changed"}
 
@@ -672,10 +707,13 @@ def login(
     ):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     token = secrets.token_urlsafe(32)
+    token_hash = _digest(token)
     now = time.time()
+    expires = now + 86400
     db.query(AuthSession).filter(AuthSession.expires <= now).delete()
-    db.add(AuthSession(token=_digest(token), uid=user.student_id, expires=now + 86400))
+    db.add(AuthSession(token=token_hash, uid=user.student_id, expires=expires))
     db.commit()
+    _SESSION_CACHE[token_hash] = (user.student_id, expires, now + 60.0)
     _set_cookie(response, request, "session", token, 86400)
     return _public_student(user)
 
@@ -684,7 +722,9 @@ def login(
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     raw_token = request.cookies.get("session", "")
     if raw_token:
-        db.query(AuthSession).filter_by(token=_digest(raw_token)).delete()
+        token_hash = _digest(raw_token)
+        _SESSION_CACHE.pop(token_hash, None)
+        db.query(AuthSession).filter_by(token=token_hash).delete()
         db.commit()
     _clear_cookie(response, request, "session")
     return {"message": "Signed out"}
@@ -833,36 +873,70 @@ def _split_sentences(block: str) -> list[str]:
     ]
 
 
+def _ensure_curriculum_cache(db: Session):
+    global _CLASSES_CACHE, _SUBJECTS_CACHE, _CHAPTERS_CACHE, _CHAPTER_BY_ID
+    if (
+        _CLASSES_CACHE is not None
+        and _SUBJECTS_CACHE is not None
+        and _CHAPTERS_CACHE is not None
+    ):
+        return
+    with _CACHE_LOCK:
+        if _CHAPTERS_CACHE is None:
+            rows = (
+                db.query(
+                    models.Chapter.chapter_id,
+                    models.Chapter.chapter_name,
+                    models.Chapter.subject_id,
+                    models.Chapter.chapter_number,
+                    models.Subject.subject_name,
+                    models.Subject.class_id,
+                    models.Class.class_name,
+                )
+                .join(models.Subject, models.Chapter.subject_id == models.Subject.subject_id)
+                .join(models.Class, models.Subject.class_id == models.Class.class_id)
+                .order_by(models.Chapter.chapter_id)
+                .all()
+            )
+            _CHAPTERS_CACHE = [
+                {
+                    "chapter_id": r[0],
+                    "chapter_name": r[1],
+                    "subject_id": r[2],
+                    "chapter_number": r[3],
+                    "subject_name": r[4],
+                    "class_id": r[5],
+                    "class_name": r[6],
+                }
+                for r in rows
+            ]
+            _CHAPTER_BY_ID = {c["chapter_id"]: c for c in _CHAPTERS_CACHE}
+        if _CLASSES_CACHE is None:
+            c_rows = db.query(models.Class).order_by(models.Class.class_id).all()
+            _CLASSES_CACHE = [
+                {"class_id": r.class_id, "class_name": r.class_name} for r in c_rows
+            ]
+        if _SUBJECTS_CACHE is None:
+            s_rows = db.query(models.Subject).order_by(models.Subject.subject_id).all()
+            _SUBJECTS_CACHE = [
+                {
+                    "subject_id": r.subject_id,
+                    "subject_name": r.subject_name,
+                    "class_id": r.class_id,
+                }
+                for r in s_rows
+            ]
+
+
 def _chapter_meta(db: Session, chapter_id: int) -> dict | None:
-    row = (
-        db.query(
-            models.Chapter.chapter_id,
-            models.Chapter.chapter_name,
-            models.Chapter.subject_id,
-            models.Chapter.chapter_number,
-            models.Subject.subject_name,
-            models.Subject.class_id,
-            models.Class.class_name,
-        )
-        .join(models.Subject, models.Chapter.subject_id == models.Subject.subject_id)
-        .join(models.Class, models.Subject.class_id == models.Class.class_id)
-        .filter(models.Chapter.chapter_id == chapter_id)
-        .first()
-    )
-    if not row:
-        return None
-    return {
-        "chapter_id": row[0],
-        "chapter_name": row[1],
-        "subject_id": row[2],
-        "chapter_number": row[3],
-        "subject_name": row[4],
-        "class_id": row[5],
-        "class_name": row[6],
-    }
+    _ensure_curriculum_cache(db)
+    return _CHAPTER_BY_ID.get(chapter_id)
 
 
 def _fetch_chapter_chunks(db: Session, chapter_id: int) -> list[dict]:
+    cached = _CHUNKS_CACHE.get(chapter_id)
+    if cached is not None:
+        return cached
     chunks: list[dict] = []
     # Prefer rich metadata chunks from bytelearn_documents when present
     if IS_POSTGRES:
@@ -900,11 +974,14 @@ def _fetch_chapter_chunks(db: Session, chapter_id: int) -> list[dict]:
             .limit(120)
             .all()
         )
-        ch = db.query(models.Chapter.chapter_name).filter_by(chapter_id=chapter_id).first()
-        cname = ch[0] if ch else ""
+        ch = _chapter_meta(db, chapter_id)
+        cname = ch["chapter_name"] if ch else ""
         for idx, (body, cid) in enumerate(ncert_rows, start=1):
             if body:
                 chunks.append({"cid": cid, "chapter": cname, "page": idx, "text": body})
+    if chunks:
+        with _CACHE_LOCK:
+            _CHUNKS_CACHE[chapter_id] = chunks
     return chunks
 
 
@@ -1005,22 +1082,19 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
         return {}, "Groq disabled"
 
     now = time.time()
-    pause = db.query(RateLimit).filter_by(bucket="groq-retry").first()
-    if pause and pause.start > now:
-        return {}, f"Groq rate limit · retry in {int(pause.start - now) + 1}s"
+    pause_entry = _RATE_MEM.get("groq-retry")
+    if pause_entry and pause_entry[0] > now:
+        return {}, f"Groq rate limit · retry in {int(pause_entry[0] - now) + 1}s"
 
     day_bucket = f"groq-day-{int(now // 86400)}"
-    counter = db.query(RateLimit).filter_by(bucket=day_bucket).first()
-    if counter and counter.hits >= daily_cap:
-        return {}, f"Daily Groq cap reached ({daily_cap})"
-    if counter:
-        counter.hits += 1
-    else:
-        db.add(RateLimit(bucket=day_bucket, start=now, hits=1))
-    db.commit()
+    with _CACHE_LOCK:
+        start_d, hits_d = _RATE_MEM.get(day_bucket, (now, 0))
+        if hits_d >= daily_cap:
+            return {}, f"Daily Groq cap reached ({daily_cap})"
+        _RATE_MEM[day_bucket] = (start_d, hits_d + 1)
 
     try:
-        res = httpx.post(
+        res = _HTTP.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -1041,11 +1115,8 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
         if res.status_code == 429:
             retry_after = float(res.headers.get("retry-after", "30") or 30)
             retry_until = time.time() + min(max(retry_after, 5), 120)
-            if pause:
-                pause.start = retry_until
-            else:
-                db.add(RateLimit(bucket="groq-retry", start=retry_until, hits=1))
-            db.commit()
+            with _CACHE_LOCK:
+                _RATE_MEM["groq-retry"] = (retry_until, 1)
             return {}, f"Groq rate limit (HTTP 429) · retry in {int(retry_after)}s"
         if res.status_code >= 400:
             return {}, f"Groq error (HTTP {res.status_code})"
@@ -1061,52 +1132,20 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
 # ---------------------------------------------------------------------------
 @app.get("/classes")
 def list_classes(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
-    rows = db.query(models.Class).order_by(models.Class.class_id).all()
-    return [{"class_id": r.class_id, "class_name": r.class_name} for r in rows]
+    _ensure_curriculum_cache(db)
+    return _CLASSES_CACHE
 
 
 @app.get("/subjects")
 def list_subjects(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
-    rows = db.query(models.Subject).order_by(models.Subject.subject_id).all()
-    return [
-        {
-            "subject_id": r.subject_id,
-            "subject_name": r.subject_name,
-            "class_id": r.class_id,
-        }
-        for r in rows
-    ]
+    _ensure_curriculum_cache(db)
+    return _SUBJECTS_CACHE
 
 
 @app.get("/chapters")
 def list_chapters(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
-    rows = (
-        db.query(
-            models.Chapter.chapter_id,
-            models.Chapter.chapter_name,
-            models.Chapter.subject_id,
-            models.Chapter.chapter_number,
-            models.Subject.subject_name,
-            models.Subject.class_id,
-            models.Class.class_name,
-        )
-        .join(models.Subject, models.Chapter.subject_id == models.Subject.subject_id)
-        .join(models.Class, models.Subject.class_id == models.Class.class_id)
-        .order_by(models.Chapter.chapter_id)
-        .all()
-    )
-    return [
-        {
-            "chapter_id": r[0],
-            "chapter_name": r[1],
-            "subject_id": r[2],
-            "chapter_number": r[3],
-            "subject_name": r[4],
-            "class_id": r[5],
-            "class_name": r[6],
-        }
-        for r in rows
-    ]
+    _ensure_curriculum_cache(db)
+    return _CHAPTERS_CACHE
 
 
 @app.get("/summaries")
@@ -1115,6 +1154,9 @@ def get_summaries(
     uid: int = Depends(current_uid),
     db: Session = Depends(get_db),
 ):
+    cached = _SUMMARIES_CACHE.get(chapter_id)
+    if cached is not None:
+        return cached
     ch = _chapter_meta(db, chapter_id)
     if not ch:
         raise HTTPException(status_code=404, detail="Chapter not found.")
@@ -1149,6 +1191,8 @@ def get_summaries(
     else:
         for row in result:
             row["original"] = False
+    with _CACHE_LOCK:
+        _SUMMARIES_CACHE[chapter_id] = result
     return result
 
 
@@ -1158,6 +1202,9 @@ def get_flashcards(
     uid: int = Depends(current_uid),
     db: Session = Depends(get_db),
 ):
+    cached = _FLASHCARDS_CACHE.get(chapter_id)
+    if cached is not None:
+        return cached
     ch = _chapter_meta(db, chapter_id)
     if not ch:
         raise HTTPException(status_code=404, detail="Chapter not found.")
@@ -1174,6 +1221,8 @@ def get_flashcards(
             continue
         raw = re.sub(r"\[\d+\]", "", raw).strip()
         out.append({"chapter_id": chapter_id, "flashcard_data": raw})
+    with _CACHE_LOCK:
+        _FLASHCARDS_CACHE[chapter_id] = out
     return out
 
 

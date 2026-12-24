@@ -95,9 +95,9 @@ def _resolve_database() -> tuple[str, dict]:
 DATABASE_URL, _connect_args = _resolve_database()
 IS_POSTGRES = DATABASE_URL.startswith("postgresql")
 
-_engine_kwargs = {"connect_args": _connect_args, "pool_pre_ping": True}
+_engine_kwargs = {"connect_args": _connect_args, "pool_pre_ping": False}
 if IS_POSTGRES:
-    _engine_kwargs.update(pool_recycle=300, pool_size=5, max_overflow=5)
+    _engine_kwargs.update(pool_recycle=120, pool_size=5, max_overflow=5)
 
 engine = create_engine(DATABASE_URL, **_engine_kwargs)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
