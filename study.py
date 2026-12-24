@@ -59,6 +59,17 @@ def highlights(db, cid):
     ]
 
 
+def display_notes(text):
+    # Strip imported page markers before Markdown or KaTeX can render them as equations.
+    text = text.split("### Find it in NCERT")[0]
+    text = re.sub(
+        r"(?i)[ \t]*\(?[ \t]*(?:\\?\[|\\\()?[ \t]*\*{0,2}\bpp?\.\s*\d+(?:\s*[-‐‑–—,]\s*\d+)*\*{0,2}[ \t]*(?:\\?\]|\\\))?[ \t]*\)?",
+        "",
+        text,
+    )
+    return re.sub(r"[ \t]+\.", ".", text).strip()
+
+
 @routes.get("/summaries")
 def summaries(chapter_id: int, db=Depends(database)):
     ch = chapter(db, chapter_id)
@@ -77,6 +88,8 @@ def summaries(chapter_id: int, db=Depends(database)):
         rows.insert(
             0, dict(chapter_id=chapter_id, summary_data=guide[0], original=False)
         )
+    for row in rows:
+        row["summary_data"] = display_notes(row["summary_data"])
     return rows
 
 
@@ -370,6 +383,19 @@ def generate(q: Quiz, uid=Depends(current), db=Depends(database)):
         for r in chapters
     ):
         raise HTTPException(400, "Class mismatch.")
+    # Track the underlying facts, even when Groq paraphrases the question.
+    recent, last_chapter = {}, {}
+    for age, (items,) in enumerate(
+        db.execute(
+            "select items from papers where uid=? order by rowid desc limit 20", (uid,)
+        )
+    ):
+        for item in json.loads(items):
+            if item.get("chapter_id") in ids:
+                recent.setdefault(item["explanation"], age)
+                last_chapter.setdefault(item["chapter_id"], age)
+    by_subject = {c["chapter_id"]: c["subject_id"] for c in chapters}
+    counts = defaultdict(int)
     pools = {}
     for cid in ids:
         rows = highlights(db, cid)
@@ -423,7 +449,12 @@ def generate(q: Quiz, uid=Depends(current), db=Depends(database)):
                 and len(text) < 180
             )
 
-        eligible.sort(key=quality)
+        eligible.sort(
+            key=lambda r: (
+                recent.get(html.escape(r["sentence"] + " — " + ref(r)), 21),
+                quality(r),
+            )
+        )
         pools[cid] = (eligible, {r["term"] for r in rows})
     quiz = []
     while len(quiz) < q.num_questions:
@@ -431,7 +462,11 @@ def generate(q: Quiz, uid=Depends(current), db=Depends(database)):
         if not ready:
             raise HTTPException(422, "Insufficient distinct NCERT evidence.")
         random.shuffle(ready)
-        for cid in ready:
+        # Rotate chapters within each subject and interleave subjects for full-class mocks.
+        ready.sort(key=lambda c: last_chapter.get(c, 21), reverse=True)
+        while ready:
+            cid = min(ready, key=lambda c: counts[by_subject[c]])
+            ready.remove(cid)
             pool, vocab = pools[cid]
             r = pool.pop()
             candidates = [t for t in vocab if t not in r["sentence"].lower()]
@@ -439,6 +474,7 @@ def generate(q: Quiz, uid=Depends(current), db=Depends(database)):
                 continue
             options = random.sample(candidates, 3) + [r["term"]]
             random.shuffle(options)
+            counts[by_subject[cid]] += 1
             quiz.append(
                 dict(
                     question="Complete the NCERT statement. " + html.escape(blank(r)),
