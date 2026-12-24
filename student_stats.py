@@ -223,7 +223,7 @@ def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
         db.query(models.Quiz)
         .filter(models.Quiz.student_id == student_id)
         .order_by(desc(models.Quiz.created_at))
-        .limit(8)
+        .limit(50)
         .all()
     )
 

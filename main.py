@@ -1236,10 +1236,10 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
     api_keys = _groq_api_keys()
     model = os.getenv("BYTLEARN_GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
     if not api_keys:
-        return {}, "Groq API key not set"
+        return {}, "AI service not configured"
     daily_cap = max(0, int(os.getenv("GROQ_DAILY_CALLS", "100") or "100"))
     if daily_cap == 0:
-        return {}, "Groq disabled"
+        return {}, "AI disabled"
 
     now = time.time()
     effective_cap = daily_cap * len(api_keys)
@@ -1247,7 +1247,7 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
     with _CACHE_LOCK:
         start_d, hits_d = _RATE_MEM.get(day_bucket, (now, 0))
         if hits_d >= effective_cap:
-            return {}, f"Daily Groq cap reached ({effective_cap})"
+            return {}, f"Daily AI limit reached ({effective_cap})"
         _RATE_MEM[day_bucket] = (start_d, hits_d + 1)
 
     is_batch = isinstance(payload, list)
@@ -1271,13 +1271,13 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
         body["reasoning_effort"] = "low"
         body["include_reasoning"] = False
 
-    last_error = "Groq unavailable"
+    last_error = "AI unavailable"
     for idx, api_key in enumerate(api_keys):
         cooldown_key = f"groq-retry-{idx}"
         pause_entry = _RATE_MEM.get(cooldown_key)
         if pause_entry and pause_entry[0] > time.time():
             remaining = int(pause_entry[0] - time.time()) + 1
-            last_error = f"Groq rate limit · retry in {remaining}s"
+            last_error = f"AI busy · retry in {remaining}s"
             continue
 
         try:
@@ -1295,21 +1295,21 @@ def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[d
                 retry_until = time.time() + min(max(retry_after, 5), 120)
                 with _CACHE_LOCK:
                     _RATE_MEM[cooldown_key] = (retry_until, 1)
-                last_error = f"Groq rate limit (HTTP 429) · retry in {int(retry_after)}s"
+                last_error = f"AI busy · retry in {int(retry_after)}s"
                 continue
             if res.status_code >= 400:
-                last_error = f"Groq error (HTTP {res.status_code})"
+                last_error = f"AI error (HTTP {res.status_code})"
                 continue
             raw_content = res.json()["choices"][0]["message"]["content"]
             if not raw_content:
-                last_error = "Groq returned empty content"
+                last_error = "AI returned empty response"
                 continue
             data = json.loads(raw_content)
             if isinstance(data, dict):
                 return data, "ok"
-            last_error = "Groq returned non-object JSON"
+            last_error = "AI returned invalid response"
         except Exception as exc:
-            last_error = f"Groq unavailable ({type(exc).__name__})"
+            last_error = f"AI unavailable ({type(exc).__name__})"
             continue
 
     return {}, last_error
@@ -1490,7 +1490,7 @@ def ask_doubt(
             ids = data.get("sources")
             if isinstance(ids, list) and all(isinstance(i, int) and 0 <= i < len(passages) for i in ids):
                 chosen_sources = [passages[i] for i in dict.fromkeys(ids)][:3]
-            mode = "Groq AI"
+            mode = "BytLearn AI"
         else:
             ai_answer = passages[0]["sentence"]
             chosen_sources = passages[:1]
@@ -1893,9 +1893,9 @@ def _build_quiz_response(q: QuizIn, uid: int, db: Session, is_mock: bool = False
     db.commit()
 
     mode = (
-        f"Groq AI {ai_count}/{len(quiz)}"
+        f"AI {ai_count}/{len(quiz)}"
         if ai_count
-        else f"Groq AI 0/{len(quiz)} · NCERT practice · {last_status or 'AI questions not validated'}"
+        else f"NCERT practice · {last_status or 'AI questions not validated'}"
     )
     # Never expose correct_answer or explanation to the client before submission.
     public_quiz = [
