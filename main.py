@@ -1,1527 +1,1480 @@
-from fastapi import FastAPI, Depends, HTTPException, Request, BackgroundTasks
-from sqlalchemy.orm import Session
-from database import SessionLocal
-from fastapi.middleware.cors import CORSMiddleware
-from otp_utils import generate_otp, hash_otp, send_otp_email
+"""BytLearn cloud API — PostgreSQL-backed FastAPI service for Render + Vercel."""
+
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from sqlalchemy import and_, or_, func, desc
-from typing import List, Dict, Any, Optional
-from dotenv import load_dotenv
-import os
+from email.message import EmailMessage
+from pathlib import Path
+import hashlib
+import html
 import json
-import secrets
-import httpx
-import bcrypt
-import models, schemas, crud
-import re
+import math
+import os
 import random
+import re
+import secrets
+import smtplib
+import ssl
+import time
+
+import bcrypt
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import Column, Float, Integer, String, Text, func, text
+from sqlalchemy.orm import Session
+
+import models
+from database import Base, IS_POSTGRES, STATE, engine, get_db
+from student_stats import get_student_statistics
+
+BASE_DIR = Path(__file__).resolve().parent
 
 
-load_dotenv()
+# ---------------------------------------------------------------------------
+# Additional lightweight app tables stored inside the SAME PostgreSQL database
+# ---------------------------------------------------------------------------
+class AuthChallenge(Base):
+    __tablename__ = "auth_challenges"
 
-app = FastAPI()
+    email = Column(String(255), primary_key=True)
+    purpose = Column(String(32), primary_key=True)
+    secret = Column(String(128), nullable=False)
+    expires = Column(Float, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    name = Column(String(100), nullable=True)
+    password_hash = Column(String(255), nullable=True)
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    token = Column(String(128), primary_key=True)
+    uid = Column(Integer, nullable=False, index=True)
+    expires = Column(Float, nullable=False)
+
+
+class RateLimit(Base):
+    __tablename__ = "rate_limits"
+
+    bucket = Column(String(255), primary_key=True)
+    start = Column(Float, nullable=False)
+    hits = Column(Integer, nullable=False, default=0)
+
+
+class QuizPaper(Base):
+    __tablename__ = "quiz_papers"
+
+    ticket = Column(String(128), primary_key=True)
+    uid = Column(Integer, nullable=False, index=True)
+    expires = Column(Float, nullable=False)
+    created_at = Column(Float, nullable=False, index=True)
+    items = Column(Text, nullable=False)
+    answers = Column(Text, nullable=True)
+
+
+# Create only the app-state tables if they do not exist yet (existing tables stay untouched).
+Base.metadata.create_all(
+    bind=engine,
+    tables=[
+        AuthChallenge.__table__,
+        AuthSession.__table__,
+        RateLimit.__table__,
+        QuizPaper.__table__,
+    ],
+)
+
+
+# ---------------------------------------------------------------------------
+# App & Middleware
+# ---------------------------------------------------------------------------
+app = FastAPI(title="BytLearn API", docs_url=None, redoc_url=None, openapi_url=None)
+
+_extra_origins = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+ALLOWED_ORIGINS = [
+    "https://bytelearn-frontend.vercel.app",
+    "http://127.0.0.1:8730",
+    "http://localhost:8730",
+    *_extra_origins,
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-def get_db():
-    db = SessionLocal()
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Health & Root
+# ---------------------------------------------------------------------------
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"status": "ok", "service": "BytLearn API"}
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
     try:
-        yield db
-    finally:
-        db.close()
+        db.execute(text("SELECT 1"))
+        students_count = db.query(func.count(models.Student.student_id)).scalar()
+        chapters_count = db.query(func.count(models.Chapter.chapter_id)).scalar()
+        return {
+            "status": "ok",
+            "database": "postgresql" if IS_POSTGRES else "sqlite",
+            "chapters": chapters_count,
+            "students": students_count,
+            "mail_configured": _mail_mode() in ("smtp", "local"),
+            "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
+        }
+    except Exception as exc:
+        return JSONResponse(
+            {"status": "error", "detail": type(exc).__name__},
+            status_code=503,
+        )
 
-# -------------------------
-# Password hashing utilities
-# -------------------------
-def hash_password(plain_password: str) -> str:
-    """Hash a password using bcrypt."""
-    if plain_password is None:
-        return ""
-    salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(plain_password.encode("utf-8"), salt)
-    return hashed.decode("utf-8")
 
-def verify_password(plain_password: str, hashed_password: str, db: Session = None, user: models.Student = None) -> bool:
-    """
-    Verify a password. Supports two modes:
-    - standard bcrypt hashed_password (starts with $2)
-    - legacy plaintext stored in DB (will re-hash and save if db+user provided)
-    """
-    if not plain_password or not hashed_password:
+# ---------------------------------------------------------------------------
+# Security, Cookies, Rate Limiting & Email helpers
+# ---------------------------------------------------------------------------
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _is_secure_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https" or bool(os.getenv("RENDER"))
+
+
+def _set_cookie(response: Response, request: Request, key: str, value: str, max_age: int):
+    response.set_cookie(
+        key=key,
+        value=value,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+        path="/",
+        max_age=max_age,
+    )
+
+
+def _clear_cookie(response: Response, request: Request, key: str):
+    response.delete_cookie(
+        key=key,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+        path="/",
+    )
+
+
+def _rate_limit(db: Session, bucket: str, max_hits: int, period_seconds: int):
+    now = time.time()
+    row = db.query(RateLimit).filter_by(bucket=bucket).first()
+    if not row or row.start <= now - period_seconds:
+        if row:
+            row.start = now
+            row.hits = 1
+        else:
+            db.add(RateLimit(bucket=bucket, start=now, hits=1))
+        db.commit()
+        return
+    row.hits += 1
+    db.commit()
+    if row.hits > max_hits:
+        raise HTTPException(status_code=429, detail="Too many requests. Try again later.")
+
+
+def _validate_and_hash_password(raw: str) -> str:
+    encoded = raw.encode("utf-8")
+    if not (
+        8 <= len(encoded) <= 72
+        and any(c.isupper() for c in raw)
+        and any(c.islower() for c in raw)
+        and any(c.isdigit() for c in raw)
+        and any(not c.isalnum() for c in raw)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Use 8-72 characters with uppercase, lowercase, a number and a symbol.",
+        )
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
+
+
+def _verify_password(plain: str, stored_hash: str, db: Session, user: models.Student) -> bool:
+    if not plain or not stored_hash or len(plain.encode("utf-8")) > 72:
         return False
-
-    try:
-        # If stored value looks like a bcrypt hash, verify normally
-        if hashed_password.startswith("$2"):
-            return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
-
-        # Legacy: stored as plaintext. Compare directly.
-        if plain_password == hashed_password:
-            # If DB and user provided, upgrade to bcrypt hash immediately.
-            if db is not None and user is not None:
-                try:
-                    user.password_hash = hash_password(plain_password)
-                    db.commit()
-                    print(f"🔒 Upgraded password for user {user.email} to bcrypt hash")
-                except Exception as e:
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
-                    print(f"⚠️ Failed to upgrade legacy password for {user.email}: {e}")
-            return True
-
-    except Exception as e:
-        print(f"Error verifying password: {e}")
-        return False
-
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            return bcrypt.checkpw(plain.encode("utf-8"), stored_hash.encode("utf-8"))
+        except ValueError:
+            return False
+    # Support legacy plaintext rows and auto-upgrade them to bcrypt on successful login.
+    if secrets.compare_digest(plain, stored_hash):
+        user.password_hash = bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+        db.commit()
+        return True
     return False
 
-@app.get("/")
-def home():
-    return {"msg": "BytLearn backend connected to Aiven ✅"}
 
-@app.get("/students", response_model=list[schemas.StudentOut])
-def get_all_students(db: Session = Depends(get_db)):
-    return crud.get_students(db)
+def _mail_mode() -> str:
+    explicit = os.getenv("BYTLEARN_MAIL", "").strip().lower()
+    if explicit:
+        return explicit
+    if os.getenv("SMTP_USER", "").strip() and os.getenv("SMTP_PASSWORD", "").strip():
+        return "smtp"
+    return "off"
 
-@app.post("/students", response_model=schemas.StudentOut)
-def create_student(student: schemas.StudentCreate, db: Session = Depends(get_db)):
-    return crud.create_student(db, student)
 
-@app.post("/register")
-async def register(student: schemas.StudentCreate, db: Session = Depends(get_db)):
-    # Check if email already exists
-    if db.query(models.Student).filter_by(email=student.email).first():
-        raise HTTPException(status_code=400, detail="Email already registered")
+def _deliver_otp(email: str, code: str, purpose: str):
+    mode = _mail_mode()
+    if mode == "local":
+        STATE.mkdir(exist_ok=True, parents=True)
+        (STATE / "last-otp.txt").write_text(f"{purpose} {email} {code}", encoding="utf-8")
+        return
+    if mode != "smtp":
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASSWORD on Render.",
+        )
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
+    smtp_port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
+    if not smtp_user or not smtp_password:
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASSWORD on Render.",
+        )
+    if smtp_host.lower() == "smtp.gmail.com":
+        smtp_password = smtp_password.replace(" ", "")
+    try:
+        msg = EmailMessage()
+        msg["From"] = smtp_user
+        msg["To"] = email
+        msg["Subject"] = "BytLearn verification code"
+        msg.set_content(
+            f"Your BytLearn {purpose} code is {code}. It expires in 10 minutes."
+        )
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as smtp:
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.login(smtp_user, smtp_password)
+            smtp.send_message(msg)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not send verification email. Check SMTP settings.",
+        ) from exc
 
-    pending = db.query(models.PendingRegistration).filter_by(email=student.email).first()
-    
-    # Generate OTP
-    otp = generate_otp()
-    otp_hash_val = hash_otp(otp)
-    expires = datetime.utcnow() + timedelta(minutes=10)
 
-    # ✅ HASH THE PASSWORD BEFORE STORING
-    hashed_password = hash_password(student.password_hash)
-
-    if pending:
-        pending.otp_hash = otp_hash_val
-        pending.otp_expires_at = expires
-        pending.otp_attempts = 0
-        pending.otp_last_sent_at = datetime.utcnow()
-        pending.name = student.name or pending.name
-        pending.password_hash = hashed_password  # ✅ Store hashed password
-        pending.class_id = student.class_id if student.class_id is not None else pending.class_id
-        db.commit()
-        await send_otp_email(student.email, otp, db=db, name=student.name)
-        return {"msg": "OTP resent"}
-
-    # Create new pending registration with hashed password
-    pending = models.PendingRegistration(
-        name=student.name,
-        email=student.email,
-        password_hash=hashed_password,  # Added missing comma here
-        class_id=student.class_id,
-        otp_hash=otp_hash_val,
-        otp_expires_at=expires,
-        otp_attempts=0,
-        otp_last_sent_at=datetime.utcnow()
-    )
-    db.add(pending)
+def _issue_challenge(
+    db: Session,
+    email: str,
+    purpose: str,
+    name: str | None = None,
+    pw_hash: str | None = None,
+):
+    code = f"{secrets.randbelow(1000000):06d}"
+    existing = db.query(AuthChallenge).filter_by(email=email, purpose=purpose).first()
+    if existing:
+        existing.secret = _digest(code)
+        existing.expires = time.time() + 600
+        existing.attempts = 0
+        existing.name = name
+        existing.password_hash = pw_hash
+    else:
+        db.add(
+            AuthChallenge(
+                email=email,
+                purpose=purpose,
+                secret=_digest(code),
+                expires=time.time() + 600,
+                attempts=0,
+                name=name,
+                password_hash=pw_hash,
+            )
+        )
     db.commit()
-    
-    await send_otp_email(student.email, otp, db=db, name=student.name)
-    
-    return {"msg": "OTP sent"}
+    _deliver_otp(email, code, purpose)
+    return {"message": "Check your inbox."}
 
-@app.get("/classes", response_model=list[schemas.ClassOut])
-def get_all_classes(db: Session = Depends(get_db)):
-    return crud.get_classes(db)
 
-@app.post("/classes", response_model=schemas.ClassOut)
-def create_class(class_: schemas.ClassCreate, db: Session = Depends(get_db)):
-    return crud.create_class(db, class_)
+def _consume_challenge(db: Session, email: str, purpose: str, secret: str) -> AuthChallenge:
+    row = db.query(AuthChallenge).filter_by(email=email, purpose=purpose).first()
+    if (
+        not row
+        or row.expires <= time.time()
+        or row.attempts >= 5
+        or not secrets.compare_digest(row.secret, _digest(secret))
+    ):
+        if row:
+            row.attempts += 1
+            db.commit()
+        raise HTTPException(status_code=400, detail="Invalid or expired code.")
+    db.delete(row)
+    db.commit()
+    return row
 
-@app.get("/subjects", response_model=list[schemas.SubjectOut])
-def get_all_subjects(db: Session = Depends(get_db)):
-    return crud.get_subjects(db)
 
-@app.post("/subjects", response_model=schemas.SubjectOut)
-def create_subject(subject: schemas.SubjectCreate, db: Session = Depends(get_db)):
-    return crud.create_subject(db, subject)
-
-@app.get("/chapters", response_model=list[schemas.ChapterOut])
-def get_all_chapters(db: Session = Depends(get_db)):
-    return crud.get_chapters(db)
-
-@app.post("/chapters", response_model=schemas.ChapterOut)
-def create_chapter(chapter: schemas.ChapterCreate, db: Session = Depends(get_db)):
-    return crud.create_chapter(db, chapter)
-
-@app.get("/summaries", response_model=list[schemas.SummaryOut])
-def get_all_summaries(db: Session = Depends(get_db)):
-    return crud.get_summaries(db)
-
-@app.post("/summaries", response_model=schemas.SummaryOut)
-def create_summary(summary: schemas.SummaryCreate, db: Session = Depends(get_db)):
-    return crud.create_summary(db, summary)
-
-@app.get("/flashcards", response_model=list[schemas.FlashcardOut])
-def get_all_flashcards(db: Session = Depends(get_db)):
-    return crud.get_flashcards(db)
-
-@app.post("/flashcards", response_model=schemas.FlashcardOut)
-def create_flashcard(flashcard: schemas.FlashcardCreate, db: Session = Depends(get_db)):
-    return crud.create_flashcard(db, flashcard)
-
-@app.get("/images", response_model=list[schemas.ImageOut])
-def get_all_images(db: Session = Depends(get_db)):
-    return crud.get_images(db)
-
-@app.post("/images", response_model=schemas.ImageOut)
-def create_image(image: schemas.ImageCreate, db: Session = Depends(get_db)):
-    return crud.create_image(db, image)
-
-@app.get("/ncert", response_model=list[schemas.NcertOut])
-def get_all_ncerts(db: Session = Depends(get_db)):
-    return crud.get_ncerts(db)
-
-@app.post("/ncert", response_model=schemas.NcertOut)
-def create_ncert(ncert: schemas.NcertCreate, db: Session = Depends(get_db)):
-    return crud.create_ncert(db, ncert)
-
-@app.post("/login")
-def login(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    password = data.get("password")
-    
-    # Find user by email
-    user = db.query(models.Student).filter_by(email=email).first()
-    
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    
-    # ✅ VERIFY PASSWORD USING BCRYPT (supports legacy plaintext and auto-upgrade)
-    if not verify_password(password, user.password_hash or "", db=db, user=user):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    
+def _public_student(user: models.Student) -> dict:
     return {
-        "student_id": user.student_id, 
-        "name": user.name, 
-        "email": user.email
+        "student_id": user.student_id,
+        "email": user.email,
+        "name": user.name,
+        "profile_picture": user.profile_picture,
+        "class_id": user.class_id,
     }
+
+
+def current_uid(request: Request, db: Session = Depends(get_db)) -> int:
+    raw_token = request.cookies.get("session", "")
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    row = (
+        db.query(AuthSession)
+        .filter(AuthSession.token == _digest(raw_token), AuthSession.expires > time.time())
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    return row.uid
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
+class EmailIn(BaseModel):
+    email: EmailStr
+
+    def address(self) -> str:
+        return self.email.strip().lower()
+
+
+class SignupIn(EmailIn):
+    name: str = Field(min_length=1, max_length=35, pattern=r"^[^<>\x00-\x1f]+$")
+    password_hash: str
+    class_id: int | None = None
+
+
+class LoginIn(EmailIn):
+    password: str
+
+
+class CodeIn(EmailIn):
+    otp: str = Field(pattern=r"^\d{6}$")
+
+
+class ResetIn(EmailIn):
+    new_password: str
+
+
+class ProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=35, pattern=r"^[^<>\x00-\x1f]+$")
+    profile_picture: str | None = Field(
+        None,
+        max_length=2000000,
+        pattern=r"^data:image/(jpeg|png|webp|gif);base64,[a-zA-Z0-9+/=]+$",
+    )
+
+
+class DoubtIn(BaseModel):
+    chapter_id: int
+    question: str = Field(min_length=2, max_length=600)
+    section: str | None = None
+    user_id: int | None = None
+
+
+class QuizIn(BaseModel):
+    chapter_id: int | None = None
+    chapter_ids: list[int] = Field(default_factory=list, max_length=100)
+    num_questions: int = Field(10, ge=1, le=90)
+    class_type: str | None = None
+    section: str | None = None
+    topic: str | None = Field(None, max_length=200)
+
+
+class ResultIn(BaseModel):
+    ticket: str
+    student_id: int
+    user_answers: list[int | None]
+    total_time_seconds: float = Field(ge=0, le=14400)
+
+
+# ---------------------------------------------------------------------------
+# Authentication & Profile Routes
+# ---------------------------------------------------------------------------
+@app.post("/register")
+def register(data: SignupIn, db: Session = Depends(get_db)):
+    email = data.address()
+    if len(email) > 40:
+        raise HTTPException(status_code=400, detail="Email must be 40 characters or fewer.")
+    name = data.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required.")
+    _rate_limit(db, "register:" + email, 1, 45)
+    existing = (
+        db.query(models.Student)
+        .filter(func.lower(models.Student.email) == email)
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="Already registered.")
+    pw_hash = _validate_and_hash_password(data.password_hash)
+    return _issue_challenge(db, email, "register", name=name, pw_hash=pw_hash)
+
 
 @app.post("/send_otp")
-async def send_otp(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    pending = db.query(models.PendingRegistration).filter_by(email=email).first()
-    if pending:
-        otp = generate_otp()
-        pending.otp_hash = hash_otp(otp)
-        pending.otp_expires_at = datetime.utcnow() + timedelta(minutes=10)
-        pending.otp_attempts = 0
-        pending.otp_last_sent_at = datetime.utcnow()
-        db.commit()
-        await send_otp_email(email, otp, db=db)
-        return {"msg": "OTP resent"}
-    user = db.query(models.Student).filter_by(email=email).first()
-    if user:
-        otp = generate_otp()
-        user.otp_hash = hash_otp(otp)
-        user.otp_expires_at = datetime.utcnow() + timedelta(minutes=10)
-        user.otp_attempts = 0
-        user.otp_last_sent_at = datetime.utcnow()
-        db.commit()
-        await send_otp_email(email, otp, db=db)
-        return {"msg": "OTP resent"}
-    raise HTTPException(status_code=404, detail="User not found")
+def resend_otp(data: EmailIn, db: Session = Depends(get_db)):
+    email = data.address()
+    _rate_limit(db, "register:" + email, 1, 45)
+    row = db.query(AuthChallenge).filter_by(email=email, purpose="register").first()
+    if not row:
+        raise HTTPException(status_code=400, detail="Register first.")
+    return _issue_challenge(db, email, "register", name=row.name, pw_hash=row.password_hash)
+
 
 @app.post("/verify_otp")
-def verify_otp(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    otp = data.get("otp")
-    pending = db.query(models.PendingRegistration).filter_by(email=email).first()
-    if not pending or not pending.otp_hash or not pending.otp_expires_at:
-        raise HTTPException(status_code=400, detail="OTP not requested")
-    if datetime.utcnow() > pending.otp_expires_at:
-        raise HTTPException(status_code=400, detail="OTP expired")
-    if pending.otp_attempts >= 5:
-        raise HTTPException(status_code=400, detail="Too many attempts")
-    if pending.otp_hash != hash_otp(otp):
-        pending.otp_attempts += 1
-        db.commit()
-        raise HTTPException(status_code=400, detail="Invalid OTP")
-
+def verify_otp(data: CodeIn, db: Session = Depends(get_db)):
+    email = data.address()
+    row = _consume_challenge(db, email, "register", data.otp)
+    existing = (
+        db.query(models.Student)
+        .filter(func.lower(models.Student.email) == email)
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="Already registered.")
     student = models.Student(
-        name=pending.name,
-        email=pending.email,
-        password_hash=pending.password_hash,
-        class_id=pending.class_id,
-        is_verified=1
+        name=row.name or "Student",
+        email=row.email,
+        password_hash=row.password_hash or "",
+        is_verified=1,
+        otp_attempts=0,
     )
     db.add(student)
-    db.delete(pending)
     db.commit()
-    return {"msg": "OTP verified"}
+    return {"message": "Verified"}
 
-# Main function for doubt resolution using NCERT content + Groq
-async def _groq_call(prompt_text: str, chapter_id: int, db2: Session) -> str:
-    """Generate answer using NCERT content + Groq API"""
-    try:
-        # Build NCERT context from database
-        q = db2.query(models.Ncert)
-        if chapter_id:
-            q = q.filter(models.Ncert.chapter_id == chapter_id)
-        rows = q.limit(12).all()
-        
-        if not rows:
-            rows = db2.query(models.Ncert).limit(20).all()
-        
-        context = "\n\n".join([r.ncert_text for r in rows if r.ncert_text])
-        if len(context) > 15000:
-            context = context[:15000]
-        
-        system_prompt = (
-            "You are an educational assistant specializing in NCERT curriculum content. "
-            "Answer based on the provided context. Be concise and helpful."
-        )
-        user_prompt = f"CONTEXT:\n{context}\n\nQUESTION:\n{prompt_text}"
-        
-        groq_url = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
-        groq_key = os.getenv("GROQ_API_KEY")
-        
-        if groq_url and groq_key:
-            headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                payload = {
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ]
-                }
-                resp = await client.post(groq_url, json=payload, headers=headers)
-                resp.raise_for_status()
-                j = resp.json()
-                if j.get("choices") and j["choices"][0].get("message"):
-                    return j["choices"][0]["message"]["content"]
-        return "Sorry, I couldn't generate an answer at this time."
-    except Exception as e:
-        print(f"Groq call failed: {e}")
-        return "Sorry, there was an error getting an answer. Please try again later."
 
-@app.post("/generate")
-async def generate(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Accept a student's doubt, persist it immediately, and schedule an asynchronous
-    task to resolve the doubt using NCERT text + Groq.
-    Returns quickly with doubt_id so frontend can poll later."""
-    body = await request.json()
-    prompt = body.get("prompt") or body.get("question") or body.get("input")
-    if not prompt:
-        raise HTTPException(status_code=400, detail="Missing prompt")
-
-    student_id = body.get("student_id")
-    chapter_id = body.get("chapter_id")
-
-    # create doubt record immediately so frontend receives an id to poll
-    doubt = models.Doubt(
-        doubt_question=prompt,
-        created_at=datetime.utcnow(),
-        student_id=student_id,
-        chapter_id=chapter_id
-    )
-    try:
-        db.add(doubt)
-        db.commit()
-        db.refresh(doubt)
-        doubt_id = doubt.doubt_id
-        print(f"Queued doubt {doubt_id} (student={student_id}, chapter={chapter_id})")
-    except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        raise HTTPException(status_code=500, detail=f"Could not save doubt: {e}")
-
-    # Background worker: resolve the doubt using NCERT + Groq
-    async def _process_doubt(doubt_id: int, prompt_text: str, student_id, chapter_id):
-        # make a new DB session for background work
-        db2 = SessionLocal()
-        try:
-            # Use direct NCERT context + Groq call
-            answer_text = await _groq_call(prompt_text, chapter_id, db2)
-
-            try:
-                resp_row = models.Response(
-                    doubt_response = answer_text or "",
-                    created_at = datetime.utcnow(),
-                    doubt_id = doubt_id
-                )
-                db2.add(resp_row)
-                db2.commit()
-                print(f"Saved background response for doubt {doubt_id}")
-            except Exception as e:
-                print(f"Failed to save response for doubt {doubt_id}: {e}")
-                try:
-                    db2.rollback()
-                except Exception:
-                    pass
-            
-            try:
-                if student_id and chapter_id:
-                    progress = db2.query(models.Progress).filter(
-                        models.Progress.student_id == student_id,
-                        models.Progress.chapter_id == chapter_id
-                    ).first()
-                    
-                    if progress:
-                        progress.doubt_id = doubt_id
-                        if not progress.strong_area or progress.strong_area == "Continue practicing":
-                            progress.strong_area = "Active learner - asking questions"
-                        db2.commit()
-                        print(f"✅ Updated progress with doubt {doubt_id}")
-                    else:
-                        chapter = db2.query(models.Chapter).filter_by(chapter_id=chapter_id).first()
-                        chapter_name = chapter.chapter_name if chapter else f"Chapter {chapter_id}"
-                        
-                        new_progress = models.Progress(
-                            student_id=student_id,
-                            chapter_id=chapter_id,
-                            doubt_id=doubt_id,
-                            quiz_id=None,
-                            avg_time=0.0,
-                            accuracy=0.0,
-                            weak_area=f"{chapter_name}: Start with quizzes to identify weak areas",
-                            strong_area="Active learner - asking questions"
-                        )
-                        db2.add(new_progress)
-                        db2.commit()
-                        print(f"✅ Created new progress record with doubt {doubt_id}")
-            except Exception as e:
-                print(f"⚠️ Failed to update progress for doubt {doubt_id}: {e}")
-                try:
-                    db2.rollback()
-                except Exception:
-                    pass
-                    
-        finally:
-            db2.close()
-
-    background_tasks.add_task(_process_doubt, doubt_id, prompt, student_id, chapter_id)
-    return {"doubt_id": doubt_id, "status": "queued"}
-    
 @app.post("/forgot_password")
-async def forgot_password(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    if not email:
-        raise HTTPException(status_code=400, detail="Email is required")
-    
-    user = db.query(models.Student).filter_by(email=email).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="If this email exists, an OTP has been sent")
-    
-    otp = generate_otp()
-    otp_hash_val = hash_otp(otp)
-    expires = datetime.utcnow() + timedelta(minutes=10)
-    
-    user.otp_hash = otp_hash_val
-    user.otp_expires_at = expires
-    user.otp_attempts = 0
-    user.otp_last_sent_at = datetime.utcnow()
-    db.commit()
+def forgot_password(data: EmailIn, db: Session = Depends(get_db)):
+    email = data.address()
+    _rate_limit(db, "forgot:" + email, 1, 45)
+    user = (
+        db.query(models.Student)
+        .filter(func.lower(models.Student.email) == email)
+        .first()
+    )
+    if user:
+        _issue_challenge(db, email, "reset")
+    return {"message": "If registered, check your email."}
 
-    await send_otp_email(email, otp, db=db)
-
-    return {"msg": "OTP sent to your email"}
 
 @app.post("/verify_reset_otp")
-def verify_reset_otp(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    otp = data.get("otp")
-    
-    if not email or not otp:
-        raise HTTPException(status_code=400, detail="Email and OTP are required")
-    
-    user = db.query(models.Student).filter_by(email=email).first()
-    if not user or not user.otp_hash or not user.otp_expires_at:
-        raise HTTPException(status_code=400, detail="OTP not requested or expired")
-    
-    if datetime.utcnow() > user.otp_expires_at:
-        raise HTTPException(status_code=400, detail="OTP expired")
-    
-    if user.otp_attempts >= 5:
-        raise HTTPException(status_code=400, detail="Too many attempts")
-    
-    if user.otp_hash != hash_otp(otp):
-        user.otp_attempts += 1
-        db.commit()
-        raise HTTPException(status_code=400, detail="Invalid OTP")
-    
-    reset_token = secrets.token_urlsafe(32)
-    
-    user.otp_hash = None
-    user.otp_expires_at = None
-    user.otp_attempts = 0
+def verify_reset_otp(
+    data: CodeIn, request: Request, response: Response, db: Session = Depends(get_db)
+):
+    email = data.address()
+    _consume_challenge(db, email, "reset", data.otp)
+    token = secrets.token_urlsafe(32)
+    existing = db.query(AuthChallenge).filter_by(email=email, purpose="grant").first()
+    if existing:
+        existing.secret = _digest(token)
+        existing.expires = time.time() + 300
+        existing.attempts = 0
+    else:
+        db.add(
+            AuthChallenge(
+                email=email,
+                purpose="grant",
+                secret=_digest(token),
+                expires=time.time() + 300,
+                attempts=0,
+            )
+        )
     db.commit()
-    
-    return {"msg": "OTP verified", "reset_token": reset_token, "email": email}
+    _set_cookie(response, request, "reset", token, 300)
+    return {"message": "Verified"}
+
 
 @app.post("/reset_password")
-def reset_password(data: dict, db: Session = Depends(get_db)):
-    email = data.get("email")
-    new_password = data.get("new_password")
-    
-    if not email or not new_password:
-        raise HTTPException(status_code=400, detail="Email and new password are required")
-    
-    if len(new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-    
-    user = db.query(models.Student).filter_by(email=email).first()
+def reset_password(
+    data: ResetIn, request: Request, response: Response, db: Session = Depends(get_db)
+):
+    email = data.address()
+    grant = request.cookies.get("reset", "")
+    if not grant:
+        raise HTTPException(status_code=400, detail="Verify the reset code first.")
+    _consume_challenge(db, email, "grant", grant)
+    new_hash = _validate_and_hash_password(data.new_password)
+    user = (
+        db.query(models.Student)
+        .filter(func.lower(models.Student.email) == email)
+        .first()
+    )
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    # ✅ HASH THE NEW PASSWORD
-    user.password_hash = hash_password(new_password)
+        raise HTTPException(status_code=404, detail="Account not found.")
+    user.password_hash = new_hash
+    db.query(AuthSession).filter_by(uid=user.student_id).delete()
     db.commit()
-    
-    return {"msg": "Password reset successful"}
+    _clear_cookie(response, request, "reset")
+    return {"message": "Password changed"}
+
+
+@app.post("/login")
+def login(
+    data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)
+):
+    email = data.address()
+    _rate_limit(db, "login:" + email, 10, 300)
+    user = (
+        db.query(models.Student)
+        .filter(func.lower(models.Student.email) == email)
+        .first()
+    )
+    if not user or not user.is_verified or not _verify_password(
+        data.password, user.password_hash or "", db, user
+    ):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    db.query(AuthSession).filter(AuthSession.expires <= now).delete()
+    db.add(AuthSession(token=_digest(token), uid=user.student_id, expires=now + 86400))
+    db.commit()
+    _set_cookie(response, request, "session", token, 86400)
+    return _public_student(user)
+
+
+@app.post("/logout")
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    raw_token = request.cookies.get("session", "")
+    if raw_token:
+        db.query(AuthSession).filter_by(token=_digest(raw_token)).delete()
+        db.commit()
+    _clear_cookie(response, request, "session")
+    return {"message": "Signed out"}
+
+
+@app.get("/students")
+def get_me(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
+    user = db.query(models.Student).filter_by(student_id=uid).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    return [_public_student(user)]
+
 
 @app.put("/students/{student_id}")
-def update_student(student_id: int, data: dict, db: Session = Depends(get_db)):
-    user = db.query(models.Student).filter_by(student_id=student_id).first()
+def update_profile(
+    student_id: int,
+    data: ProfileIn,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    if uid != student_id:
+        raise HTTPException(status_code=403, detail="Account mismatch.")
+    name = data.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required.")
+    user = db.query(models.Student).filter_by(student_id=uid).first()
     if not user:
-        raise HTTPException(status_code=404, detail="Student not found")
-    if "name" in data and data["name"]:
-        user.name = data["name"].strip()
-    if "profile_picture" in data:
-        pic = data["profile_picture"]
-        if pic is None:
-            user.profile_picture = None
-        else:
-            max_chars = 2 * 1024 * 1024
-            if len(pic) > max_chars:
-                raise HTTPException(status_code=400, detail="Profile image too large (max 2MB).")
-            user.profile_picture = pic
+        raise HTTPException(status_code=404, detail="Account not found.")
+    user.name = name
+    if data.profile_picture is not None:
+        user.profile_picture = data.profile_picture
     db.commit()
-    db.refresh(user)
-    return {
-        "msg": "Profile updated successfully",
-        "student_id": user.student_id,
-        "name": user.name,
-        "email": user.email,
-        "profile_picture": user.profile_picture
-    }
+    return _public_student(user)
 
-@app.post("/generate_quiz")
-async def generate_quiz(request: Request, db: Session = Depends(get_db)):
-    """Generate NEET-pattern quiz questions using NCERT content + Groq"""
-    try:
-        body = await request.json()
-        chapter_id = body.get("chapter_id")
-        num_questions = body.get("num_questions", 10)
-        
-        if not chapter_id:
-            raise HTTPException(status_code=400, detail="chapter_id is required")
-        
-        # Get chapter details
-        chapter = db.query(models.Chapter).filter_by(chapter_id=chapter_id).first()
-        if not chapter:
-            raise HTTPException(status_code=404, detail="Chapter not found")
-        
-        topic = chapter.chapter_name
-        
-        # Get NCERT content for this chapter
-        q = db.query(models.Ncert).filter(models.Ncert.chapter_id == chapter_id)
-        rows = q.limit(40).all()
-        
-        if not rows:
-            return {"quiz": [], "error": "Not enough NCERT content found"}
-        
-        context = "\n\n".join([r.ncert_text for r in rows if r.ncert_text])
-        if len(context) > 20000:
-            context = context[:20000]
-        
-        chapter_name = chapter.chapter_name if chapter else f"Chapter {chapter_id}"
-        
-        groq_url = os.getenv("GROQ_API_URL")
-        groq_key = os.getenv("GROQ_API_KEY")
-        
-        if not groq_url or not groq_key:
-            raise HTTPException(status_code=500, detail="Groq API not configured")
-        
-        system_prompt = f"""You are an expert NEET Biology question generator with deep knowledge of NCERT curriculum and NEET exam patterns.
-
-Create {num_questions} high-quality multiple-choice questions based STRICTLY on the provided NCERT content from the specified chapter.
-
-CRITICAL: AVOID REPETITION
-- Do NOT generate questions similar to previously generated questions from this chapter
-- Vary specific topics, concepts, and angles being tested
-- If a concept was tested before, approach it from a completely different perspective
-- Focus on untested subsections, examples, or applications from the chapter
-
-STRICT REQUIREMENTS:
-
-1. CONTENT ALIGNMENT:
-   - Every question MUST be derived directly from the provided NCERT chapter content below
-   - Do NOT use external knowledge or information beyond the given NCERT text
-   - Questions should cover key concepts, definitions, processes, and examples mentioned in the chapter
-   - Ensure questions span across different sections of the chapter for comprehensive coverage
-
-2. NEET DIFFICULTY STANDARD:
-   - Questions must match authentic NEET exam difficulty (moderate to hard)
-   - Include a mix of: 40% factual recall, 35% application-based, 25% conceptual understanding
-   - Avoid overly easy or trivial questions that test only surface-level memorization
-   - Create questions that require careful reading and critical thinking
-
-3. QUESTION STRUCTURE:
-   - Each question must have EXACTLY 4 options labeled A, B, C, D
-   - Options should be similar in length (within 2-3 words difference)
-   - All options must be grammatically parallel and stylistically consistent
-   - Avoid patterns like "all of the above" or "none of the above" unless absolutely necessary
-   - Include statement-based questions (Assertion-Reason format) where appropriate
-
-4. OPTION QUALITY (CRITICAL):
-   - Correct answer must be definitively correct based on NCERT content
-   - All 3 distractors must be highly plausible and scientifically reasonable
-   - Distractors should be based on:
-     * Common student misconceptions
-     * Related but incorrect concepts from the same chapter
-     * Partial truths or incomplete statements
-     * Similar-sounding terms or processes
-   - Avoid obviously wrong answers (like joke options or absurd statements)
-   - Make the student think carefully between 2-3 options
-
-5. SCIENTIFIC RIGOR:
-   - Use precise scientific terminology as given in NCERT
-   - Maintain taxonomic accuracy (correct genus, species, family names)
-   - Include proper units, values, and ranges where applicable
-   - Use standard nomenclature and conventions
-
-6. EXPLANATION REQUIREMENTS:
-   - Start with NCERT reference: "According to [Chapter Name]..."
-   - Quote exact relevant lines from NCERT that support the correct answer
-   - Explain clearly WHY the correct answer is right
-   - Explain WHY each distractor is incorrect with specific reasoning
-   - Connect explanation back to the chapter's key concepts
-   - Keep explanations comprehensive but concise (4-6 sentences)
-
-7. QUESTION DIVERSITY:
-   - Vary question types: definitions, functions, examples, comparisons, sequences, exceptions, processes
-   - Cover different topics within the chapter evenly
-   - Alternate question stems: "Which of the following...", "Identify the correct...", "What is the role of...", "During which process..."
-   - Include statement-based questions (Statement I and II format) when appropriate
-   - Test relationships between concepts, not just isolated facts
-
-FORMAT YOUR RESPONSE AS VALID JSON ONLY:
-{{
-  "questions": [
-    {{
-      "question": "Complete question text here",
-      "options": ["Option A text", "Option B text", "Option C text", "Option D text"],
-      "correct_answer": "A",
-      "explanation": "According to NCERT [Chapter], '[exact quote from NCERT]'. This establishes that [explanation]. Option B is incorrect because [reason]. Option C is incorrect because [reason]. Option D is incorrect because [reason].",
-      "topic_tags": ["main topic", "subtopic"]
-    }}
-  ]
-}}
-
-NCERT CONTEXT:
-{context}
-
-Generate exactly {num_questions} UNIQUE questions following all requirements above. Return ONLY valid JSON, no additional text before or after."""
-
-        headers = {
-            "Authorization": f"Bearer {groq_key}",
-            "Content-Type": "application/json"
-        }
-        
-        payload = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": [
-                {"role": "system", "content": system_prompt}
-            ],
-            "temperature": 0.7,
-            "max_tokens": 6000
-        }
-        
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            response = await client.post(groq_url, json=payload, headers=headers)
-            response.raise_for_status()
-            result = response.json()
-            
-            ai_response = None
-            if result.get("choices") and result["choices"]:
-                message = result["choices"][0].get("message")
-                if message and isinstance(message, dict):
-                    ai_response = message.get("content")
-            
-            if not ai_response:
-                raise HTTPException(status_code=500, detail="Invalid AI response")
-            
-            json_start = ai_response.find('{')
-            json_end = ai_response.rfind('}') + 1
-            
-            if json_start == -1 or json_end <= 0:
-                raise HTTPException(status_code=500, detail="Invalid JSON in AI response")
-            
-            quiz_data = json.loads(ai_response[json_start:json_end])
-            questions = quiz_data.get("questions", [])
-            
-            if not questions:
-                return {"quiz": [], "error": "No questions generated"}
-            
-            formatted_quiz = []
-            for q in questions[:num_questions]:
-                opts = q.get("options", [])[:4]
-                while len(opts) < 4:
-                    opts.append("")
-                
-                formatted_quiz.append({
-                    "question": q.get("question", "").strip(),
-                    "options": opts,
-                    "correct_answer": q.get("correct_answer", "A"),
-                    "explanation": q.get("explanation", ""),
-                    "chapter_name": q.get("chapter_name", "Mixed")
-                })
-            
-            return {
-                "quiz": formatted_quiz,
-                "topic": chapter_name,
-                "total_questions": len(formatted_quiz)
-            }
-            
-    except json.JSONDecodeError as e:
-        print(f"JSON parsing error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to parse AI response")
-    except httpx.HTTPStatusError as e:
-        print(f"Groq API error: {e.response.status_code} - {e.response.text}")
-        raise HTTPException(status_code=500, detail="AI service error")
-    except Exception as e:
-        print(f"Quiz generation error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/generate_and_save_quiz")
-async def generate_and_save_quiz(request: Request, db: Session = Depends(get_db)):
-    try:
-        body = await request.json()
-        chapter_id = body.get("chapter_id")
-        student_id = body.get("student_id")
-        quiz_questions = body.get("quiz") or []
-
-        if not quiz_questions or not isinstance(quiz_questions, list):
-            raise HTTPException(status_code=400, detail="Missing or invalid 'quiz' array")
-
-        quiz = models.Quiz(
-            created_at=datetime.utcnow(),
-            result_date=datetime.utcnow(),
-            attempt_number=1,
-            started_at=datetime.utcnow(),
-            ended_at=datetime.utcnow(),
-            score=0,
-            chapter_id=chapter_id,
-            student_id=student_id
-        )
-        db.add(quiz)
-        db.flush()
-
-        saved_items = []
-        for q in quiz_questions:
-            item = models.QuizItem(
-                question=q.get("question", ""),
-                answer_explain=q.get("explanation", ""),
-                quiz_id=quiz.quiz_id
-            )
-            db.add(item)
-            db.flush()
-
-            opts = q.get("options", []) or []
-            corr = q.get("correct_answer", None)
-            for idx, opt_text in enumerate(opts):
-                is_correct = False
-                if isinstance(corr, int):
-                    is_correct = (idx == corr)
-                elif isinstance(corr, str) and corr:
-                    try:
-                        is_correct = (corr.strip().upper() == chr(65 + idx))
-                    except Exception:
-                        is_correct = False
-                elif corr is None:
-                    is_correct = (idx == 0)
-
-                safe_opt = (opt_text or "").strip()
-                if len(safe_opt) > 35:
-                    safe_opt = safe_opt[:35]
-                if not safe_opt:
-                    safe_opt = "(no text)"
-                option = models.Option(
-                    opt=safe_opt,
-                    correct="True" if is_correct else "False",
-                    question_id=item.question_id
-                )
-                db.add(option)
-
-            saved_items.append({"question_id": item.question_id, "question": item.question})
-
-        db.commit()
-        return {"quiz_id": quiz.quiz_id, "items": saved_items}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/update_quiz_score")
-async def update_quiz_score(data: dict, db: Session = Depends(get_db)):
-    quiz_id = data.get("quiz_id")
-    if not quiz_id:
-        raise HTTPException(status_code=400, detail="Missing quiz_id")
-    try:
-        score_val = data.get("score")
-        if score_val is None:
-            raise HTTPException(status_code=400, detail="Missing score")
-        score = float(score_val)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid score value")
-
-    quiz = db.query(models.Quiz).filter_by(quiz_id=quiz_id).first()
-    if not quiz:
-        raise HTTPException(status_code=404, detail="Quiz not found")
-
-    quiz.score = score
-    quiz.ended_at = datetime.utcnow()
-    quiz.result_date = datetime.utcnow()
-    db.commit()
-    db.refresh(quiz)
-    return {"msg": "quiz score updated", "quiz_id": quiz.quiz_id, "score": float(quiz.score)}
-
-@app.post("/save_quiz_result")
-async def save_quiz_result(request: Request, db: Session = Depends(get_db)):
-    try:
-        body = await request.json()
-        quiz_id = body.get("quiz_id")
-        student_id = body.get("student_id")
-        chapter_id = body.get("chapter_id")
-        quiz_questions = body.get("quiz") or []
-        user_answers = body.get("user_answers")
-        total_time_seconds = body.get("total_time_seconds", 0)
-
-        score = 0
-        correct_count = 0
-        total_questions = len(quiz_questions)
-
-        if total_questions > 0 and user_answers and len(user_answers) == total_questions:
-            for i, q in enumerate(quiz_questions):
-                correct_answer_letter = q.get("correct_answer", "").strip().upper()
-                user_answer_index = user_answers[i]
-
-                if user_answer_index is not None:
-                    user_answer_letter = chr(65 + user_answer_index)
-                    if user_answer_letter == correct_answer_letter:
-                        correct_count += 1
-            
-            score = round((correct_count / total_questions) * 100, 2)
-
-        if quiz_id:
-            existing = db.query(models.Quiz).filter_by(quiz_id=quiz_id).first()
-            if not existing:
-                raise HTTPException(status_code=404, detail="Quiz not found")
-            existing.score = score
-            existing.ended_at = datetime.utcnow()
-            existing.result_date = datetime.utcnow()
-            db.commit()
-            db.refresh(existing)
-            
-            update_student_progress(
-                student_id=student_id,
-                chapter_id=chapter_id,
-                quiz_id=existing.quiz_id,
-                db=db
-            )
-            
-            return {"msg": "quiz updated", "quiz_id": existing.quiz_id, "score": float(existing.score)}
-
-        ended_at_time = datetime.utcnow()
-        started_at_time = ended_at_time - timedelta(seconds=total_time_seconds)
-
-        quiz = models.Quiz(
-            created_at = started_at_time,
-            result_date = ended_at_time,
-            attempt_number = 1,
-            started_at = started_at_time,
-            ended_at = ended_at_time,
-            score = score,
-            chapter_id = chapter_id,
-            student_id = student_id
-        )
-        db.add(quiz)
-        db.flush()
-
-        saved_items = []
-        for q in quiz_questions:
-            item = models.QuizItem(
-                question = q.get("question", ""),
-                answer_explain = q.get("explanation", "") or "",
-                quiz_id = quiz.quiz_id
-            )
-            db.add(item)
-            db.flush()
-
-            opts = q.get("options", []) or []
-            corr = q.get("correct_answer", None)
-            for idx, opt_text in enumerate(opts):
-                is_correct = False
-                if isinstance(corr, int):
-                    is_correct = (idx == corr)
-                elif isinstance(corr, str) and corr:
-                    try:
-                        is_correct = (corr.strip().upper() == chr(65 + idx))
-                    except Exception:
-                        is_correct = False
-                elif corr is None:
-                    is_correct = (idx == 0)
-
-                safe_opt = (opt_text or "").strip()
-                if len(safe_opt) > 35:
-                    safe_opt = safe_opt[:35]
-                if not safe_opt:
-                    safe_opt = "(no text)"
-                option = models.Option(
-                    opt = safe_opt,
-                    correct = "True" if is_correct else "False",
-                    question_id = item.question_id
-                )
-                db.add(option)
-
-            saved_items.append({"question_id": item.question_id, "question": item.question})
-
-        db.commit()
-        
-        update_student_progress(
-            student_id=student_id,
-            chapter_id=chapter_id,
-            quiz_id=quiz.quiz_id,
-            db=db
-        )
-        
-        return {"msg": "quiz saved", "quiz_id": quiz.quiz_id, "score": score, "correct": correct_count, "total": total_questions, "items": saved_items}
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/doubt/{doubt_id}")
-def get_doubt_details(doubt_id: int, db: Session = Depends(get_db)):
-    """Retrieve a doubt and its latest response so frontend can poll for answers."""
-    doubt = db.query(models.Doubt).filter_by(doubt_id=doubt_id).first()
-    if not doubt:
-        raise HTTPException(status_code=404, detail="Doubt not found")
-    resp = db.query(models.Response).filter_by(doubt_id=doubt_id).order_by(models.Response.created_at.desc()).first()
-    response_data = {
-        "doubt_id": doubt.doubt_id,
-        "question": doubt.doubt_question,
-        "created_at": doubt.created_at.isoformat() if doubt.created_at else None,
-        "response": resp.doubt_response if resp else None,
-        "response_created_at": resp.created_at.isoformat() if resp and resp.created_at else None
-    }
-
-    return response_data
-
-def update_student_progress(student_id: int, chapter_id: int, quiz_id: int = None, 
-                           doubt_id: int = None, db: Session = None):
-    """
-    Update or create progress record for a student after quiz or doubt activity.
-    """
-    try:
-        chapter = db.query(models.Chapter).filter_by(chapter_id=chapter_id).first()
-        chapter_name = chapter.chapter_name if chapter else f"Chapter {chapter_id}"
-        
-        quizzes = db.query(models.Quiz).filter(
-            models.Quiz.student_id == student_id,
-            models.Quiz.chapter_id == chapter_id
-        ).all()
-        
-        if not quizzes:
-            return
-        
-        scores = [float(q.score) for q in quizzes if q.score is not None]
-        accuracy = sum(scores) / len(scores) if scores else 0
-        
-        times = []
-        for q in quizzes:
-            if q.started_at and q.ended_at:
-                duration = (q.ended_at - q.started_at).total_seconds()
-                times.append(duration)
-        avg_time = sum(times) / len(times) if times else 0
-        
-        if accuracy >= 80:
-            strong_area = f"{chapter_name}: Excellent performance ({accuracy:.1f}%)"
-            weak_area = ""
-        elif accuracy >= 60:
-            strong_area = f"{chapter_name}: Good understanding of basics"
-            weak_area = f"{chapter_name}: Some advanced topics need revision ({accuracy:.1f}%)"
-        else:
-            strong_area = ""
-            weak_area = f"{chapter_name}: Needs significant revision ({accuracy:.1f}%)"
-        
-        progress = db.query(models.Progress).filter(
-            models.Progress.student_id == student_id,
-            models.Progress.chapter_id == chapter_id
-        ).first()
-        
-        if progress:
-            progress.avg_time = round(avg_time, 2)
-            progress.accuracy = round(accuracy, 2)
-            progress.weak_area = weak_area or "No major weak areas"
-            progress.strong_area = strong_area or "Continue practicing"
-            if quiz_id:
-                progress.quiz_id = quiz_id
-            if doubt_id:
-                progress.doubt_id = doubt_id
-            
-            print(f"✅ UPDATED progress for student {student_id}, chapter {chapter_id}: {accuracy:.1f}% accuracy")
-        else:
-            progress = models.Progress(
-                student_id=student_id,
-                chapter_id=chapter_id,
-                quiz_id=quiz_id,
-                doubt_id=doubt_id,
-                avg_time=round(avg_time, 2),
-                accuracy=round(accuracy, 2),
-                weak_area=weak_area or "No major weak areas",
-                strong_area=strong_area or "Continue practicing"
-            )
-            db.add(progress)
-            print(f"✅ CREATED new progress for student {student_id}, chapter {chapter_id}: {accuracy:.1f}% accuracy")
-        
-        db.commit()
-        
-    except Exception as e:
-        print(f"❌ Error updating progress: {e}")
-        try:
-            db.rollback()
-        except:
-            pass
 
 @app.get("/students/{student_id}/statistics")
-def get_student_statistics(student_id: int, db: Session = Depends(get_db)):
-    """Get comprehensive statistics for a student"""
-    
-    student = db.query(models.Student).filter_by(student_id=student_id).first()
-    if not student:
-        raise HTTPException(status_code=404, detail="Student not found")
-    
-    quizzes = db.query(models.Quiz).filter_by(student_id=student_id).all()
-    doubts = db.query(models.Doubt).filter_by(student_id=student_id).all()
-    
-    quiz_count = len(quizzes)
-    if quiz_count > 0:
-        scores = [float(q.score) for q in quizzes if q.score is not None]
-        avg_score = sum(scores) / len(scores) if scores else 0
-        best_score = max(scores) if scores else 0
-        
-        times = []
-        for q in quizzes:
-            if q.started_at and q.ended_at:
-                duration = (q.ended_at - q.started_at).total_seconds()
-                times.append(duration)
-        
-        avg_time = sum(times) / len(times) if times else 0
-        fastest_time = min(times) if times else 0
-    else:
-        avg_score = 0
-        best_score = 0
-        avg_time = 0
-        fastest_time = 0
-    
-    doubt_count = len(doubts)
-    resolved_doubts = db.query(models.Doubt).filter(
-        models.Doubt.student_id == student_id,
-        models.Doubt.doubt_id.in_(
-            db.query(models.Response.doubt_id).distinct()
+def student_statistics(
+    student_id: int,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    if uid != student_id:
+        raise HTTPException(status_code=403, detail="Account mismatch.")
+    return get_student_statistics(uid, db)
+
+
+# ---------------------------------------------------------------------------
+# Committed revision guides (all 79 chapters — zero PDF dependency)
+# ---------------------------------------------------------------------------
+_GUIDE_CACHE: dict[int, str] | None = None
+_SPECIAL_GUIDES: dict[str, str] | None = None
+
+
+def _load_guides() -> tuple[dict[int, str], dict[str, str]]:
+    global _GUIDE_CACHE, _SPECIAL_GUIDES
+    if _GUIDE_CACHE is not None and _SPECIAL_GUIDES is not None:
+        return _GUIDE_CACHE, _SPECIAL_GUIDES
+
+    guides: dict[int, str] = {}
+    specials: dict[str, str] = {}
+    try:
+        topics_lines = (BASE_DIR / "topics.txt").read_text(encoding="utf-8").splitlines()
+        teaching_map: dict[int, list[str]] = {}
+        for line in (BASE_DIR / "teaching.txt").read_text(encoding="utf-8").splitlines():
+            parts = line.split("|")
+            if len(parts) >= 5 and parts[0].isdigit():
+                teaching_map[int(parts[0])] = parts[1:]
+
+        for idx, line in enumerate(
+            (BASE_DIR / "revision.txt").read_text(encoding="utf-8").splitlines()
+        ):
+            parts = line.split("|")
+            if len(parts) < 5 or not parts[0].isdigit():
+                continue
+            cid = int(parts[0])
+            points = parts[1:]
+            headings = topics_lines[idx].split("|") if idx < len(topics_lines) else []
+            sections = []
+            for i, point in enumerate(points):
+                head = headings[i] if i < len(headings) else f"Key Concept {i + 1}"
+                sections.append(f"### {head}\n\n{point.strip()}")
+            qa = teaching_map.get(cid, [])
+            if len(qa) >= 4:
+                sections.append(
+                    f"### Concept Check\n\n**{qa[0].strip()}**\n\n{qa[1].strip()}"
+                )
+                sections.append(
+                    f"### Check your understanding\n\n**{qa[2].strip()}**\n\n{qa[3].strip()}"
+                )
+            guides[cid] = "\n\n".join(sections)
+
+        for fname, title in (("plant.md", "plant kingdom"), ("solutions.md", "solutions")):
+            fpath = BASE_DIR / fname
+            if fpath.is_file():
+                specials[title] = fpath.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+
+    _GUIDE_CACHE = guides
+    _SPECIAL_GUIDES = specials
+    return guides, specials
+
+
+def _clean_notes(text_value: str) -> str:
+    cleaned = text_value.split("### Find it in NCERT")[0]
+    cleaned = re.sub(
+        r"(?i)[ \t]*\(?[ \t]*(?:\\?\[|\\\()?[ \t]*\*{0,2}\bpp?\.\s*\d+(?:\s*[-‐‑–—,]\s*\d+)*\*{0,2}[ \t]*(?:\\?\]|\\\))?[ \t]*\)?",
+        "",
+        cleaned,
+    )
+    return re.sub(r"[ \t]+\.", ".", cleaned).strip()
+
+
+# ---------------------------------------------------------------------------
+# Textbook Retrieval & Groq AI helpers (uses PostgreSQL ncert + bytelearn_documents)
+# ---------------------------------------------------------------------------
+STOP_WORDS = frozenset(
+    """
+    a an the and or but if then else for of to in on at by with from as is are was were
+    be been being do does did have has had can could may might must shall should will would
+    this that these those it its they them their we us our you your he him his she her
+    what which who whom whose where when why how about into over after before under between
+    very more most some any such only own same so than too just also not no nor out up down
+    explain define describe tell give write state list name mention find ncert chapter
+    """.split()
+)
+
+
+def _tokenize(value: str) -> list[str]:
+    return [
+        tok
+        for tok in re.findall(r"[a-z0-9]+", value.lower())
+        if len(tok) > 2 and tok not in STOP_WORDS
+    ]
+
+
+def _split_sentences(block: str) -> list[str]:
+    raw = re.sub(r"\s+", " ", block or "").strip()
+    if not raw:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", raw)
+    return [
+        p.strip()
+        for p in parts
+        if 35 <= len(p.strip()) <= 360 and not p.strip().endswith("?")
+    ]
+
+
+def _chapter_meta(db: Session, chapter_id: int) -> dict | None:
+    row = (
+        db.query(
+            models.Chapter.chapter_id,
+            models.Chapter.chapter_name,
+            models.Chapter.subject_id,
+            models.Chapter.chapter_number,
+            models.Subject.subject_name,
+            models.Subject.class_id,
+            models.Class.class_name,
         )
-    ).count()
-    
-    doubt_resolution_rate = (resolved_doubts / doubt_count * 100) if doubt_count > 0 else 0
-    
-    study_streak = calculate_study_streak(student_id, db)
-    topic_performance = get_topic_performance(student_id, db)
-    weekly_trend = get_weekly_trend(student_id, db)
-    strong_areas, weak_areas = get_areas_from_progress(student_id, db)
-    recent_activity = get_recent_activity(student_id, db)
-    suggestions = generate_suggestions_from_progress(student_id, avg_time, db)
-    
+        .join(models.Subject, models.Chapter.subject_id == models.Subject.subject_id)
+        .join(models.Class, models.Subject.class_id == models.Class.class_id)
+        .filter(models.Chapter.chapter_id == chapter_id)
+        .first()
+    )
+    if not row:
+        return None
     return {
-        "student_id": student_id,
-        "summary": {
-            "study_streak": study_streak,
-            "average_score": round(avg_score, 1),
-            "avg_quiz_time": round(avg_time, 0),
-            "doubt_resolution_rate": round(doubt_resolution_rate, 0)
-        },
-        "performance": {
-            "quizzes_completed": quiz_count,
-            "average_score": round(avg_score, 1),
-            "best_score": round(best_score, 1),
-            "avg_time_per_quiz": round(avg_time, 0),
-            "fastest_completion": round(fastest_time, 0)
-        },
-        "topic_performance": topic_performance,
-        "weekly_trend": weekly_trend,
-        "strong_areas": strong_areas,
-        "weak_areas": weak_areas,
-        "recent_activity": recent_activity,
-        "suggestions": suggestions
+        "chapter_id": row[0],
+        "chapter_name": row[1],
+        "subject_id": row[2],
+        "chapter_number": row[3],
+        "subject_name": row[4],
+        "class_id": row[5],
+        "class_name": row[6],
     }
 
 
-def calculate_study_streak(student_id: int, db: Session) -> int:
-    """Calculate consecutive days of study activity"""
-    quiz_dates = db.query(
-        func.date(models.Quiz.created_at).label('date')
-    ).filter(
-        models.Quiz.student_id == student_id
-    ).distinct().order_by(desc('date')).all()
-    
-    if not quiz_dates:
-        return 0
-    
-    dates = [d[0] for d in quiz_dates]
-    today = datetime.now().date()
-    streak = 0
-    current_date = today
-    
-    for date in dates:
-        if date == current_date:
-            streak += 1
-            current_date -= timedelta(days=1)
-        elif date < current_date:
-            break
-    
-    return streak
-
-
-def get_topic_performance(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get performance breakdown for the 6 most recently quizzed chapters"""
-    
-    latest_quiz_subquery = db.query(
-        models.Quiz.chapter_id,
-        func.max(models.Quiz.created_at).label('last_quiz_date')
-    ).filter(
-        models.Quiz.student_id == student_id
-    ).group_by(
-        models.Quiz.chapter_id
-    ).subquery('latest_quiz')
-
-    results = db.query(
-        models.Chapter.chapter_id,
-        models.Chapter.chapter_name,
-        func.avg(models.Quiz.score).label('avg_score')
-    ).join(
-        latest_quiz_subquery, models.Chapter.chapter_id == latest_quiz_subquery.c.chapter_id
-    ).join(
-        models.Quiz, 
-        and_(
-            models.Quiz.chapter_id == models.Chapter.chapter_id,
-            models.Quiz.student_id == student_id
+def _fetch_chapter_chunks(db: Session, chapter_id: int) -> list[dict]:
+    chunks: list[dict] = []
+    # Prefer rich metadata chunks from bytelearn_documents when present
+    if IS_POSTGRES:
+        doc_rows = db.execute(
+            text(
+                "SELECT content, metadata, chapter_id, chapter_name "
+                "FROM bytelearn_documents WHERE chapter_id = :cid LIMIT 120"
+            ),
+            {"cid": chapter_id},
+        ).fetchall()
+        for content, meta, cid, cname in doc_rows:
+            if not content:
+                continue
+            page = 1
+            if isinstance(meta, dict):
+                page = meta.get("page_start") or meta.get("page") or 1
+            elif isinstance(meta, str):
+                try:
+                    m = json.loads(meta)
+                    page = m.get("page_start") or m.get("page") or 1
+                except ValueError:
+                    page = 1
+            chunks.append(
+                {
+                    "cid": cid,
+                    "chapter": cname or "",
+                    "page": int(page) if str(page).isdigit() else 1,
+                    "text": content,
+                }
+            )
+    if not chunks:
+        ncert_rows = (
+            db.query(models.Ncert.ncert_text, models.Ncert.chapter_id)
+            .filter(models.Ncert.chapter_id == chapter_id)
+            .limit(120)
+            .all()
         )
-    ).group_by(
-        models.Chapter.chapter_id,
-        models.Chapter.chapter_name,
-        latest_quiz_subquery.c.last_quiz_date
-    ).order_by(
-        desc(latest_quiz_subquery.c.last_quiz_date)
-    ).limit(6).all()
+        ch = db.query(models.Chapter.chapter_name).filter_by(chapter_id=chapter_id).first()
+        cname = ch[0] if ch else ""
+        for idx, (body, cid) in enumerate(ncert_rows, start=1):
+            if body:
+                chunks.append({"cid": cid, "chapter": cname, "page": idx, "text": body})
+    return chunks
 
-    if not results:
+
+def _rank_passages(
+    db: Session, chapter_id: int, question: str, chapter_name: str, limit_n: int = 6
+) -> list[dict]:
+    q_tokens = set(_tokenize(question))
+    if not q_tokens:
         return []
+    q_stems = {t.rstrip("s") for t in q_tokens}
 
-    topic_data = []
-    for chapter_id, chapter_name, avg_score in results:
-        words = chapter_name.replace(" and ", " & ").split()
-        short_name = " ".join(words[:3]) if len(words) > 3 else chapter_name
+    chunks = _fetch_chapter_chunks(db, chapter_id)
+    # Also widen search across NCERT if chapter chunks yield very weak matches.
+    candidates: list[tuple[float, dict]] = []
 
-        topic_data.append({
-            "name": short_name,
-            "full_name": chapter_name,
-            "score": round(float(avg_score), 1) if avg_score is not None else 0,
-        })
-    
-    return topic_data
+    def score_chunks(chunk_list: list[dict], boost: float = 1.0):
+        doc_freq: Counter[str] = Counter()
+        parsed_sentences = []
+        for ch in chunk_list:
+            for sent in _split_sentences(ch["text"]):
+                toks = Counter(t.rstrip("s") for t in _tokenize(sent))
+                if not toks:
+                    continue
+                for tok in toks:
+                    doc_freq[tok] += 1
+                parsed_sentences.append((ch, sent, toks))
+        total_docs = max(len(parsed_sentences), 1)
+        for ch, sent, toks in parsed_sentences:
+            overlap = q_stems & toks.keys()
+            if not overlap:
+                continue
+            score = boost * sum(
+                math.log(1 + total_docs / doc_freq[t]) * min(toks[t], 3) ** 0.5
+                for t in overlap
+            )
+            candidates.append(
+                (
+                    score,
+                    {
+                        "cid": ch["cid"],
+                        "chapter": ch["chapter"] or chapter_name,
+                        "page": ch["page"],
+                        "sentence": sent,
+                    },
+                )
+            )
 
+    score_chunks(chunks, boost=1.2)
 
-def get_weekly_trend(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get performance trend for last 7 days"""
-    today = datetime.now().date()
-    weekly_data = []
-    
-    for i in range(6, -1, -1):
-        date = today - timedelta(days=i)
-        
-        day_quizzes = db.query(
-            func.avg(models.Quiz.score).label('avg_score')
-        ).filter(
-            models.Quiz.student_id == student_id,
-            func.date(models.Quiz.created_at) == date
-        ).first()
-        
-        avg_score = float(day_quizzes.avg_score) if day_quizzes.avg_score else 0
-        
-        weekly_data.append({
-            "day": date.strftime('%a'),
-            "date": date.isoformat(),
-            "score": round(avg_score, 1)
-        })
-    
-    return weekly_data
+    if len(candidates) < 2 and IS_POSTGRES:
+        like_terms = sorted(q_tokens, key=len, reverse=True)[:3]
+        if like_terms:
+            clauses = " OR ".join(f"content ILIKE :t{i}" for i in range(len(like_terms)))
+            params = {f"t{i}": f"%{term}%" for i, term in enumerate(like_terms)}
+            extra_rows = db.execute(
+                text(
+                    f"SELECT content, metadata, chapter_id, chapter_name "
+                    f"FROM bytelearn_documents WHERE {clauses} LIMIT 40"
+                ),
+                params,
+            ).fetchall()
+            extra_chunks = []
+            for content, meta, cid, cname in extra_rows:
+                page = 1
+                if isinstance(meta, dict):
+                    page = meta.get("page_start") or meta.get("page") or 1
+                extra_chunks.append(
+                    {
+                        "cid": cid,
+                        "chapter": cname or "",
+                        "page": int(page) if str(page).isdigit() else 1,
+                        "text": content,
+                    }
+                )
+            score_chunks(extra_chunks, boost=1.0)
 
-
-def get_areas_from_progress(student_id: int, db: Session) -> tuple:
-    """Retrieve strong and weak areas from the Progress table"""
-    
-    subquery = db.query(
-        models.Progress.chapter_id,
-        func.max(models.Progress.accuracy).label('max_accuracy')
-    ).filter(
-        models.Progress.student_id == student_id
-    ).group_by(
-        models.Progress.chapter_id
-    ).subquery()
-    
-    progress_records = db.query(models.Progress).join(
-        subquery,
-        and_(
-            models.Progress.chapter_id == subquery.c.chapter_id,
-            models.Progress.accuracy == subquery.c.max_accuracy,
-            models.Progress.student_id == student_id
-        )
-    ).order_by(desc(models.Progress.accuracy)).all()
-    
-    if not progress_records:
-        return [], []
-    
-    strong_areas = []
-    weak_areas = []
-    seen_chapters = set()
-    
-    for progress in progress_records:
-        if progress.chapter_id in seen_chapters:
+    candidates.sort(key=lambda pair: -pair[0])
+    seen: set[str] = set()
+    picked: list[dict] = []
+    for _, item in candidates:
+        sig = item["sentence"][:80].lower()
+        if sig in seen:
             continue
-        
-        seen_chapters.add(progress.chapter_id)
-        
-        accuracy = float(progress.accuracy) if progress.accuracy else 0
-        
-        chapter = db.query(models.Chapter).filter_by(
-            chapter_id=progress.chapter_id
-        ).first()
-        chapter_name = chapter.chapter_name if chapter else f"Chapter {progress.chapter_id}"
-        
-        if accuracy >= 80:
-            if progress.strong_area and progress.strong_area != "Continue practicing":
-                if ": " in progress.strong_area:
-                    detail = progress.strong_area.split(": ", 1)[1]
-                else:
-                    detail = progress.strong_area
-            else:
-                detail = f"Excellent performance ({accuracy:.1f}%)"
-            strong_areas.append({
-                "topic": chapter_name,
-                "detail": detail,
-                "accuracy": accuracy
-            })
-        
-        elif accuracy > 0:
-            if progress.weak_area and progress.weak_area != "No major weak areas":
-                if ": " in progress.weak_area:
-                    detail = progress.weak_area.split(": ", 1)[1]
-                else:
-                    detail = progress.weak_area
-            else:
-                detail = f"Needs improvement ({accuracy:.1f}%)"
-            weak_areas.append({
-                "topic": chapter_name,
-                "detail": detail,
-                "accuracy": accuracy
-            })
-    
-    return strong_areas[:3], weak_areas[:3]
+        seen.add(sig)
+        picked.append(item)
+        if len(picked) >= limit_n:
+            break
+    return picked
 
 
-def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get recent quizzes and activity"""
-    recent_quizzes = db.query(models.Quiz).filter(
-        models.Quiz.student_id == student_id
-    ).order_by(
-        desc(models.Quiz.created_at)
-    ).limit(5).all()
-    
-    activities = []
-    for quiz in recent_quizzes:
-        chapter = db.query(models.Chapter).filter_by(
-            chapter_id=quiz.chapter_id
-        ).first()
-        
-        date_str = quiz.created_at.date().isoformat() if quiz.created_at else None
-        
-        if quiz.started_at and quiz.ended_at:
-            duration = (quiz.ended_at - quiz.started_at).total_seconds()
-            time_str = f"{int(duration)}s"
-        else:
-            time_str = "N/A"
-        
-        activities.append({
-            "activity": f"Quiz: {chapter.chapter_name if chapter else 'Unknown'}",
-            "date": date_str,
-            "score": round(float(quiz.score), 0) if quiz.score else None,
-            "time": time_str
-        })
-    
-    return activities
+def _groq_json(db: Session, system_prompt: str, payload: dict | list) -> tuple[dict, str]:
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("BYTLEARN_GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    if not api_key:
+        return {}, "Groq API key not set"
+    daily_cap = max(0, int(os.getenv("GROQ_DAILY_CALLS", "100") or "100"))
+    if daily_cap == 0:
+        return {}, "Groq disabled"
 
-def generate_suggestions_from_progress(student_id: int, avg_time: float, 
-                                       db: Session) -> List[Dict[str, str]]:
-    """Generate personalized study suggestions"""
-    suggestions = []
-    
-    progress_records = db.query(models.Progress).filter(
-        models.Progress.student_id == student_id,
-        models.Progress.accuracy < 80
-    ).order_by(models.Progress.accuracy).limit(2).all()
-    
-    for progress in progress_records:
-        chapter = db.query(models.Chapter).filter_by(
-            chapter_id=progress.chapter_id
-        ).first()
-        chapter_name = chapter.chapter_name if chapter else f"Chapter {progress.chapter_id}"
-        
-        suggestions.append({
-            "title": f"Focus on {chapter_name}",
-            "detail": f"Current accuracy: {float(progress.accuracy):.1f}%. Practice 10 MCQs daily and review concepts thoroughly."
-        })
-    
-    if avg_time > 180:
-        suggestions.append({
-            "title": "Improve quiz speed",
-            "detail": "Take timed quizzes to improve pacing to under 150 seconds."
-        })
-    
-    strong_progress = db.query(models.Progress).filter(
-        models.Progress.student_id == student_id,
-        models.Progress.accuracy >= 80
-    ).order_by(desc(models.Progress.accuracy)).first()
-    
-    if strong_progress and len(suggestions) < 3:
-        chapter = db.query(models.Chapter).filter_by(
-            chapter_id=strong_progress.chapter_id
-        ).first()
-        chapter_name = chapter.chapter_name if chapter else f"Chapter {strong_progress.chapter_id}"
-        
-        suggestions.append({
-            "title": f"Maintain excellence in {chapter_name}",
-            "detail": f"Outstanding {float(strong_progress.accuracy):.1f}% accuracy! Keep revising to retain mastery."
-        })
-    
-    if not suggestions:
-        suggestions.append({
-            "title": "Keep up the great work!",
-            "detail": "Continue your consistent study habits and regular practice."
-        })
-    
-    return suggestions[:3]
+    now = time.time()
+    pause = db.query(RateLimit).filter_by(bucket="groq-retry").first()
+    if pause and pause.start > now:
+        return {}, f"Groq rate limit · retry in {int(pause.start - now) + 1}s"
 
-@app.post("/generate_mock_test")
-async def generate_mock_test(request: Request, db: Session = Depends(get_db)):
-    """Generate a comprehensive mock test covering multiple chapters"""
+    day_bucket = f"groq-day-{int(now // 86400)}"
+    counter = db.query(RateLimit).filter_by(bucket=day_bucket).first()
+    if counter and counter.hits >= daily_cap:
+        return {}, f"Daily Groq cap reached ({daily_cap})"
+    if counter:
+        counter.hits += 1
+    else:
+        db.add(RateLimit(bucket=day_bucket, start=now, hits=1))
+    db.commit()
+
     try:
-        body = await request.json()
-        
-        chapter_ids = body.get("chapter_ids", [])
-        num_questions = body.get("num_questions", 20)
-        class_type = body.get("class_type", "class11")
-        
-        if not chapter_ids:
-            raise HTTPException(status_code=400, detail="chapter_ids is required")
+        res = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.25,
+                "max_tokens": 1100,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=25.0,
+        )
+        if res.status_code == 429:
+            retry_after = float(res.headers.get("retry-after", "30") or 30)
+            retry_until = time.time() + min(max(retry_after, 5), 120)
+            if pause:
+                pause.start = retry_until
+            else:
+                db.add(RateLimit(bucket="groq-retry", start=retry_until, hits=1))
+            db.commit()
+            return {}, f"Groq rate limit (HTTP 429) · retry in {int(retry_after)}s"
+        if res.status_code >= 400:
+            return {}, f"Groq error (HTTP {res.status_code})"
+        content = res.json()["choices"][0]["message"]["content"]
+        data = json.loads(content)
+        return (data if isinstance(data, dict) else {}), "ok"
+    except Exception as exc:
+        return {}, f"Groq unavailable ({type(exc).__name__})"
 
-        # Build context from all specified chapters
-        all_ncert_rows = []
-        for chapter_id in chapter_ids:
-            q = db.query(models.Ncert).filter(models.Ncert.chapter_id == chapter_id)
-            rows = q.limit(10).all()
-            all_ncert_rows.extend(rows)
-        
-        if not all_ncert_rows:
-            return {"quiz": [], "error": "Not enough NCERT content found for mock test generation."}
-        
-        # Build context with chapter names
-        context_parts = []
-        for row in all_ncert_rows:
-            if row.ncert_text:
-                chapter = db.query(models.Chapter).filter_by(chapter_id=row.chapter_id).first()
-                chapter_name = chapter.chapter_name if chapter else f"Chapter {row.chapter_id}"
-                context_parts.append(f"[{chapter_name}]\n{row.ncert_text}")
-        
-        context = "\n\n".join(context_parts)
-        if len(context) > 20000:
-            context = context[:20000]
-        
-        # Get chapter names for prompt
-        chapter_names = []
-        for chapter_id in chapter_ids:
-            chapter = db.query(models.Chapter).filter_by(chapter_id=chapter_id).first()
-            if chapter:
-                chapter_names.append(chapter.chapter_name)
-        
-        chapters_list = ", ".join(chapter_names[:10]) + ("..." if len(chapter_names) > 10 else "")
-        
-        # Validate API configuration
-        groq_url = os.getenv("GROQ_API_URL")
-        groq_key = os.getenv("GROQ_API_KEY")
-        
-        if not groq_url or not groq_key:
-            raise HTTPException(status_code=500, detail="Groq API not configured")
-        
-        # Complete system prompt for mock test generation
-        system_prompt = f"""You are an expert NEET Biology question generator creating a MOCK TEST covering multiple chapters.
 
-Create {num_questions} high-quality multiple-choice questions distributed across these chapters:
-{chapters_list}
+# ---------------------------------------------------------------------------
+# Curriculum & Study Routes (authenticated via session cookie)
+# ---------------------------------------------------------------------------
+@app.get("/classes")
+def list_classes(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
+    rows = db.query(models.Class).order_by(models.Class.class_id).all()
+    return [{"class_id": r.class_id, "class_name": r.class_name} for r in rows]
 
-CRITICAL DISTRIBUTION REQUIREMENTS:
-- Generate questions EVENLY across ALL chapters provided
-- Aim for approximately {num_questions // len(chapter_ids)} questions per chapter
-- Do NOT focus on just 2-3 chapters - cover ALL chapters comprehensively
-- Ensure diverse topic coverage within each chapter
-- Don't just randomly generate many questions from just one or two chapters - balance it out!
-- Dont generate more than 2 questions from one chapter
 
-1. CONTENT ALIGNMENT:
-   - Every question MUST be derived from the provided NCERT content
-   - Questions should span across different sections of each chapter
-   - Focus on key concepts, definitions, processes from each chapter
-   - Include chapter name in explanations for better context
+@app.get("/subjects")
+def list_subjects(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
+    rows = db.query(models.Subject).order_by(models.Subject.subject_id).all()
+    return [
+        {
+            "subject_id": r.subject_id,
+            "subject_name": r.subject_name,
+            "class_id": r.class_id,
+        }
+        for r in rows
+    ]
 
-2. NEET EXAM STANDARDS:
-   - Match authentic NEET difficulty (moderate to challenging)
-   - Include: 40% recall, 35% application, 25% analysis questions
-   - Test understanding of biological processes and relationships
-   - Include diagram-based questions where relevant
 
-3. QUESTION STRUCTURE:
-   - Each question must have EXACTLY 4 options (A, B, C, D)
-   - All options should be similar in length and style
-   - Avoid using "All/None of the above" unless truly necessary
-   - Include statement-based questions (Assertion-Reason format)
+@app.get("/chapters")
+def list_chapters(uid: int = Depends(current_uid), db: Session = Depends(get_db)):
+    rows = (
+        db.query(
+            models.Chapter.chapter_id,
+            models.Chapter.chapter_name,
+            models.Chapter.subject_id,
+            models.Chapter.chapter_number,
+            models.Subject.subject_name,
+            models.Subject.class_id,
+            models.Class.class_name,
+        )
+        .join(models.Subject, models.Chapter.subject_id == models.Subject.subject_id)
+        .join(models.Class, models.Subject.class_id == models.Class.class_id)
+        .order_by(models.Chapter.chapter_id)
+        .all()
+    )
+    return [
+        {
+            "chapter_id": r[0],
+            "chapter_name": r[1],
+            "subject_id": r[2],
+            "chapter_number": r[3],
+            "subject_name": r[4],
+            "class_id": r[5],
+            "class_name": r[6],
+        }
+        for r in rows
+    ]
 
-4. OPTION QUALITY:
-   - One definitively correct answer based on NCERT text
-   - Three plausible distractors based on common misconceptions
-   - All options must be scientifically valid statements
-   - Make students think carefully between 2-3 close options
 
-6. EXPLANATION REQUIREMENTS:
-   - Start with NCERT reference: "According to [Chapter Name]..."
-   - Quote exact relevant lines from NCERT that support the correct answer
-   - Explain clearly WHY the correct answer is right
-   - Explain WHY each distractor is incorrect with specific reasoning
-   - Connect explanation back to the chapter's key concepts
-   - Keep explanations comprehensive but concise (4-6 sentences)
+@app.get("/summaries")
+def get_summaries(
+    chapter_id: int,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    ch = _chapter_meta(db, chapter_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
 
-FORMAT YOUR RESPONSE AS VALID JSON ONLY:
-{{
-  "questions": [
-    {{
-      "question": "Complete question text here",
-      "options": ["Option A text", "Option B text", "Option C text", "Option D text"],
-      "correct_answer": "A",
-      "explanation": "According to NCERT [Chapter], '[exact quote]'. This establishes that [explanation]. Option B is incorrect because [reason]. Option C is incorrect because [reason]. Option D is incorrect because [reason].",
-      "chapter_name": "Chapter Name Here"
-    }}
-  ]
-}}
+    db_rows = (
+        db.query(models.Summary)
+        .filter(models.Summary.chapter_id == chapter_id)
+        .all()
+    )
+    result = [
+        {
+            "chapter_id": r.chapter_id,
+            "summary_data": _clean_notes(r.summary_data or ""),
+            "original": True,
+        }
+        for r in db_rows
+        if (r.summary_data or "").strip()
+    ]
 
-NCERT CONTEXT:
-{context}
+    guides, specials = _load_guides()
+    cname_key = ch["chapter_name"].strip().lower()
+    guide_md = specials.get(cname_key) or guides.get(chapter_id)
+    if guide_md:
+        result.insert(
+            0,
+            {
+                "chapter_id": chapter_id,
+                "summary_data": _clean_notes(guide_md),
+                "original": False,
+            },
+        )
+    else:
+        for row in result:
+            row["original"] = False
+    return result
 
-Generate exactly {num_questions} UNIQUE questions distributed across all chapters. Return ONLY valid JSON."""
 
-        # Call Groq API
-        headers = {
-            "Authorization": f"Bearer {groq_key}",
-            "Content-Type": "application/json"
+@app.get("/flashcards")
+def get_flashcards(
+    chapter_id: int,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    ch = _chapter_meta(db, chapter_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+    rows = (
+        db.query(models.Flashcard)
+        .filter(models.Flashcard.chapter_id == chapter_id)
+        .order_by(models.Flashcard.flashcard_id)
+        .all()
+    )
+    out = []
+    for r in rows:
+        raw = (r.flashcard_data or "").strip()
+        if not raw:
+            continue
+        raw = re.sub(r"\[\d+\]", "", raw).strip()
+        out.append({"chapter_id": chapter_id, "flashcard_data": raw})
+    return out
+
+
+@app.post("/ask-doubt")
+def ask_doubt(
+    q: DoubtIn,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    _rate_limit(db, f"ask:{uid}", 20, 60)
+    ch = _chapter_meta(db, q.chapter_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+
+    norm_q = re.sub(r"\bwhat['’]?s\b", "what is", q.question.strip().lower()).strip(" ?!.")
+    conversational = bool(
+        re.fullmatch(
+            r"(hi|hello|hey|hai|hiya)( there)?|(?:who|what) (?:are|r) (?:you|u)|what can (?:you|u) do|help|your name",
+            norm_q,
+        )
+    )
+
+    if conversational:
+        data, status = _groq_json(
+            db,
+            'Reply warmly in 1-2 short sentences as BytLearn, an NCERT NEET study tutor. Output {"answer":"..."}.',
+            {"question": q.question, "chapter": ch["chapter_name"]},
+        )
+        answer = (data.get("answer") or "").strip()
+        if answer:
+            return {"answer": answer, "sources": [], "mode": "Groq AI", "reference": ""}
+        return {
+            "answer": f"I'm BytLearn, your NCERT tutor! Ask me anything about {ch['chapter_name']} or any NEET chapter.",
+            "sources": [],
+            "mode": "BytLearn Tutor",
+            "reference": "",
         }
 
-        payload = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": [
-                {"role": "system", "content": system_prompt}
-            ],
-            "temperature": 0.7,
-            "max_tokens": 6000
-        }
+    passages = _rank_passages(db, q.chapter_id, q.question, ch["chapter_name"], limit_n=6)
+    ai_answer = ""
+    mode = ""
+    chosen_sources = passages[:3]
 
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            response = await client.post(groq_url, json=payload, headers=headers)
-            response.raise_for_status()
-            result = response.json()
-            
-            # Extract AI response
-            ai_response = None
-            if result.get("choices") and result["choices"]:
-                message = result["choices"][0].get("message", {})
-                ai_response = message.get("content")
-
-            if not ai_response:
-                raise HTTPException(status_code=500, detail="Invalid AI response")
-
-            # Parse JSON safely
-            json_start = ai_response.find('{')
-            json_end = ai_response.rfind('}') + 1
-            if json_start == -1 or json_end <= 0:
-                raise HTTPException(status_code=500, detail="Invalid JSON in AI response")
-
-            quiz_data = json.loads(ai_response[json_start:json_end])
-            questions = quiz_data.get("questions", [])
-
-            if not questions:
-                return {"quiz": [], "error": "No questions generated"}
-
-            # Format quiz for frontend
-            formatted_quiz = []
-            for q in questions[:num_questions]:
-                opts = q.get("options", [])[:4]
-                while len(opts) < 4:
-                    opts.append("")
-                
-                formatted_quiz.append({
-                    "question": q.get("question", "").strip(),
-                    "options": opts,
-                    "correct_answer": q.get("correct_answer", "A"),
-                    "explanation": q.get("explanation", ""),
-                    "chapter_name": q.get("chapter_name", "Mixed")
-                })
-
+    if passages:
+        data, status = _groq_json(
+            db,
+            (
+                "Answer the student's NCERT/NEET question clearly as a friendly tutor in under 120 words. "
+                "Ground your answer in the provided textbook excerpts and explain why simply. "
+                'Return {"answer":"...","sources":[0,1]} using zero-based indexes of excerpts you used.'
+            ),
+            {
+                "question": q.question,
+                "chapter": ch["chapter_name"],
+                "excerpts": [f"{p['chapter']}: {p['sentence']}" for p in passages],
+            },
+        )
+        if isinstance(data.get("answer"), str) and data["answer"].strip():
+            ai_answer = data["answer"].strip()
+            ids = data.get("sources")
+            if isinstance(ids, list) and all(isinstance(i, int) and 0 <= i < len(passages) for i in ids):
+                chosen_sources = [passages[i] for i in dict.fromkeys(ids)][:3]
+            mode = "Groq AI"
+        else:
+            ai_answer = passages[0]["sentence"]
+            chosen_sources = passages[:1]
+            mode = f"NCERT excerpts · {status}"
+    else:
+        data, status = _groq_json(
+            db,
+            (
+                "Answer the student's NCERT/NEET science question accurately in under 110 words in simple language. "
+                'Return {"answer":"..."}.'
+            ),
+            {"question": q.question, "chapter": ch["chapter_name"]},
+        )
+        if isinstance(data.get("answer"), str) and data["answer"].strip():
+            ai_answer = data["answer"].strip()
+            chosen_sources = []
+            mode = "Groq AI"
+        else:
             return {
-                "quiz": formatted_quiz,
-                "topic": f"{class_type.upper()} Mock Test",
-                "total_questions": len(formatted_quiz)
+                "answer": "I couldn't find matching NCERT excerpts for that question. Try adding a specific concept or keyword.",
+                "sources": [],
+                "mode": status or "No matching text",
+                "reference": "",
             }
 
-    except httpx.HTTPStatusError as e:
-        print(f"Groq API error: {e.response.status_code} - {e.response.text}")
-        raise HTTPException(status_code=500, detail="AI service error")
-    except json.JSONDecodeError as e:
-        print(f"JSON parsing error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to parse AI response")
-    except Exception as e:
-        print(f"Mock test generation error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    # Persist doubt + answer in PostgreSQL
+    try:
+        doubt = models.Doubt(
+            doubt_question=q.question,
+            student_id=uid,
+            chapter_id=q.chapter_id,
+            created_at=datetime.utcnow(),
+        )
+        db.add(doubt)
+        db.flush()
+        db.add(
+            models.Response(
+                doubt_response=ai_answer,
+                doubt_id=doubt.doubt_id,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    sources = [
+        {"page": s["page"], "chapter_id": s["cid"], "chapter": s["chapter"]}
+        for s in chosen_sources
+    ]
+    return {"answer": ai_answer, "sources": sources, "mode": mode, "reference": ""}
+
+
+def _extract_candidate_facts(db: Session, ch: dict, max_facts: int = 80) -> list[dict]:
+    chunks = _fetch_chapter_chunks(db, ch["chapter_id"])
+    facts = []
+    seen = set()
+    for chunk in chunks:
+        for sent in _split_sentences(chunk["text"]):
+            if len(sent) < 45 or len(sent) > 260:
+                continue
+            if re.search(r"(figure|fig\.|table\s+\d|exercise|example\s+\d|\bpage\b)", sent, re.I):
+                continue
+            key = sent[:60].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            facts.append(
+                {
+                    "chapter_id": ch["chapter_id"],
+                    "chapter_name": ch["chapter_name"],
+                    "page": chunk["page"],
+                    "fact": sent,
+                }
+            )
+            if len(facts) >= max_facts:
+                return facts
+    return facts
+
+
+def _make_fallback_mcq(item: dict, distractor_pool: list[str]) -> dict | None:
+    fact = item["fact"]
+    # Pick a meaningful scientific keyword/phrase from the sentence
+    words = [
+        w
+        for w in re.findall(r"[A-Za-z][A-Za-z-]{4,}", fact)
+        if w.lower() not in STOP_WORDS
+    ]
+    if not words:
+        return None
+    answer = max(dict.fromkeys(words), key=len)
+    stem = re.sub(r"\b" + re.escape(answer) + r"\b", "______", fact, count=1)
+    if stem == fact:
+        return None
+    others = [w for w in distractor_pool if w.lower() != answer.lower()]
+    if len(others) < 3:
+        return None
+    choices = [answer] + random.sample(others, 3)
+    random.shuffle(choices)
+    return {
+        "question": html.escape(f"Complete the NCERT statement: {stem}"),
+        "options": [html.escape(c) for c in choices],
+        "correct_answer": "ABCD"[choices.index(answer)],
+        "explanation": html.escape(f"{fact} — NCERT · {item['chapter_name']}"),
+        "chapter_id": item["chapter_id"],
+        "chapter_name": item["chapter_name"],
+        "page": item["page"],
+    }
+
+
+@app.post("/generate_mock_test")
+@app.post("/generate_quiz")
+def generate_quiz(
+    q: QuizIn,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    _rate_limit(db, f"quiz:{uid}", 15, 60)
+    ids = [q.chapter_id] if q.chapter_id else list(dict.fromkeys(q.chapter_ids))
+    if not ids:
+        raise HTTPException(status_code=400, detail="Select at least one chapter.")
+
+    chapters = []
+    for cid in ids:
+        meta = _chapter_meta(db, cid)
+        if not meta:
+            raise HTTPException(status_code=404, detail=f"Chapter {cid} not found.")
+        chapters.append(meta)
+
+    # Track recently used facts per student so back-to-back quizzes stay fresh
+    recent_explanations: set[str] = set()
+    recent_papers = (
+        db.query(QuizPaper)
+        .filter_by(uid=uid)
+        .order_by(QuizPaper.created_at.desc())
+        .limit(15)
+        .all()
+    )
+    for paper in recent_papers:
+        try:
+            for prev in json.loads(paper.items):
+                if prev.get("chapter_id") in ids:
+                    recent_explanations.add((prev.get("explanation") or "")[:90])
+        except ValueError:
+            pass
+
+    # Rotate across chapters / subjects
+    by_subject: dict[int, list[dict]] = defaultdict(list)
+    for ch in chapters:
+        by_subject[ch["subject_id"]].append(ch)
+    for lst in by_subject.values():
+        random.shuffle(lst)
+
+    ordered_chapters: list[dict] = []
+    subject_keys = list(by_subject.keys())
+    random.shuffle(subject_keys)
+    while any(by_subject[s] for s in subject_keys):
+        for s in subject_keys:
+            if by_subject[s]:
+                ordered_chapters.append(by_subject[s].pop())
+
+    pools: dict[int, list[dict]] = {}
+    all_terms: list[str] = []
+    for ch in ordered_chapters:
+        raw_facts = _extract_candidate_facts(db, ch, max_facts=45)
+        fresh = [
+            f
+            for f in raw_facts
+            if html.escape(f"{f['fact']} — NCERT · {f['chapter_name']}")[:90]
+            not in recent_explanations
+        ]
+        pool = fresh if len(fresh) >= 3 else raw_facts
+        random.shuffle(pool)
+        pools[ch["chapter_id"]] = pool
+        for f in pool[:10]:
+            for w in re.findall(r"[A-Za-z][A-Za-z-]{4,}", f["fact"]):
+                if w.lower() not in STOP_WORDS:
+                    all_terms.append(w)
+
+    term_pool = list(dict.fromkeys(all_terms))
+    selected_facts: list[dict] = []
+    quiz: list[dict] = []
+
+    while len(quiz) < q.num_questions:
+        progressed = False
+        for ch in ordered_chapters:
+            pool = pools.get(ch["chapter_id"], [])
+            while pool:
+                candidate = pool.pop()
+                mcq = _make_fallback_mcq(candidate, term_pool)
+                if mcq:
+                    selected_facts.append(candidate)
+                    quiz.append(mcq)
+                    progressed = True
+                    break
+            if len(quiz) >= q.num_questions:
+                break
+        if not progressed:
+            break
+
+    if not quiz:
+        raise HTTPException(
+            status_code=404,
+            detail="Not enough textbook content found to build a quiz for this selection.",
+        )
+
+    # Upgrade batches of 10 with Groq AI conceptual MCQs
+    ai_count = 0
+    last_status = ""
+    for start in range(0, len(quiz), 10):
+        batch = quiz[start : start + 10]
+        batch_facts = selected_facts[start : start + 10]
+        data, status = _groq_json(
+            db,
+            (
+                "Generate one conceptual NCERT/NEET MCQ per indexed fact. "
+                "Provide 4 plausible, distinct options. Put the correct answer FIRST, "
+                "copied verbatim as a short phrase from the fact. Avoid blanks or ambiguous stems. "
+                'Return {"items":[{"index":0,"question":"...?","options":["correct","wrong1","wrong2","wrong3"]}]}.'
+            ),
+            [{"index": i, "fact": f["fact"]} for i, f in enumerate(batch_facts)],
+        )
+        if status != "ok":
+            last_status = status
+            break
+        items = data.get("items")
+        if not isinstance(items, list):
+            last_status = "AI questions not validated"
+            break
+        used = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            i = item.get("index")
+            stem = item.get("question")
+            choices = item.get("options")
+            if type(i) is not int or not 0 <= i < len(batch) or i in used:
+                continue
+            if (
+                not isinstance(stem, str)
+                or not 15 <= len(stem.strip()) <= 260
+                or not stem.strip().endswith("?")
+            ):
+                continue
+            if (
+                not isinstance(choices, list)
+                or len(choices) != 4
+                or not all(isinstance(x, str) and 0 < len(x.strip()) <= 120 for x in choices)
+            ):
+                continue
+            opts = [x.strip() for x in choices]
+            if len({x.casefold() for x in opts}) != 4:
+                continue
+            correct = opts[0]
+            random.shuffle(opts)
+            batch[i].update(
+                question="AI practice · " + html.escape(stem.strip()),
+                options=[html.escape(x) for x in opts],
+                correct_answer="ABCD"[opts.index(correct)],
+            )
+            used.add(i)
+            ai_count += 1
+
+    ticket = secrets.token_urlsafe(24)
+    now = time.time()
+    db.query(QuizPaper).filter(QuizPaper.expires < now, QuizPaper.answers.is_(None)).delete()
+    db.add(
+        QuizPaper(
+            ticket=ticket,
+            uid=uid,
+            expires=now + 14400,
+            created_at=now,
+            items=json.dumps(quiz),
+            answers=None,
+        )
+    )
+    db.commit()
+
+    mode = (
+        f"Groq AI {ai_count}/{len(quiz)}"
+        if ai_count
+        else f"Groq AI 0/{len(quiz)} · NCERT practice · {last_status or 'AI questions not validated'}"
+    )
+    return {"quiz": quiz, "ticket": ticket, "ai_count": ai_count, "mode": mode}
+
+
+@app.post("/save_quiz_result")
+def save_quiz_result(
+    data: ResultIn,
+    uid: int = Depends(current_uid),
+    db: Session = Depends(get_db),
+):
+    if data.student_id != uid:
+        raise HTTPException(status_code=403, detail="Account mismatch.")
+
+    paper = (
+        db.query(QuizPaper)
+        .filter(
+            QuizPaper.ticket == data.ticket,
+            QuizPaper.uid == uid,
+            QuizPaper.answers.is_(None),
+            QuizPaper.expires > time.time(),
+        )
+        .first()
+    )
+    if not paper:
+        raise HTTPException(status_code=409, detail="Quiz expired or already submitted.")
+
+    items = json.loads(paper.items)
+    if len(items) != len(data.user_answers) or any(
+        a not in (None, 0, 1, 2, 3) for a in data.user_answers
+    ):
+        raise HTTPException(status_code=400, detail="Invalid answers.")
+
+    groups: dict[int | None, list[bool]] = defaultdict(list)
+    for item, ans in zip(items, data.user_answers):
+        groups[item.get("chapter_id")].append(ans == "ABCD".index(item["correct_answer"]))
+
+    total_correct = sum(sum(v) for v in groups.values())
+    score = round(100.0 * total_correct / len(items), 2)
+    now = datetime.utcnow()
+    single_cid = next(iter(groups)) if len(groups) == 1 else None
+
+    attempt_num = (
+        db.query(func.count(models.Quiz.quiz_id))
+        .filter(
+            models.Quiz.student_id == uid,
+            models.Quiz.chapter_id == single_cid if single_cid is not None else models.Quiz.chapter_id.is_(None),
+        )
+        .scalar()
+        + 1
+    )
+
+    quiz_row = models.Quiz(
+        created_at=now,
+        result_date=now,
+        attempt_number=attempt_num,
+        started_at=now - timedelta(seconds=data.total_time_seconds),
+        ended_at=now,
+        score=score,
+        chapter_id=single_cid,
+        student_id=uid,
+    )
+    db.add(quiz_row)
+    db.flush()
+
+    for chapter_id, hits in groups.items():
+        db.add(
+            models.Progress(
+                student_id=uid,
+                chapter_id=chapter_id,
+                quiz_id=quiz_row.quiz_id,
+                accuracy=round(100.0 * sum(hits) / len(hits), 2),
+                avg_time=round(data.total_time_seconds / len(items), 2),
+            )
+        )
+
+    paper.answers = json.dumps(data.user_answers)
+    db.commit()
+    return {"score": score, "quiz_id": quiz_row.quiz_id}
