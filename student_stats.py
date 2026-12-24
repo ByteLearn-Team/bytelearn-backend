@@ -23,8 +23,8 @@ def calculate_study_streak(student_id: int, db: Session) -> int:
     # Convert to list of dates
     dates = [day.fromisoformat(str(d[0])) for d in quiz_dates]
 
-    # Calculate streak from today
-    today = datetime.now().date()
+    # Calculate streak from today (UTC to match stored Quiz.created_at timestamps)
+    today = datetime.utcnow().date()
     streak = 0
     current_date = today
 
@@ -39,43 +39,45 @@ def calculate_study_streak(student_id: int, db: Session) -> int:
 
 
 def get_topic_performance(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get performance breakdown for the 6 most recently quizzed chapters/topics."""
-    # Find the 6 most recent unique chapters the student has taken a quiz in
-    latest_quiz_subquery = (
+    """Get performance breakdown for the 6 most recently practiced chapters (quizzes + mock tests)."""
+    # Query Progress joined to Quiz so BOTH single-chapter quizzes AND multi-chapter mock tests count!
+    latest_subquery = (
         db.query(
-            models.Quiz.chapter_id,
+            models.Progress.chapter_id,
             func.max(models.Quiz.created_at).label("last_quiz_date"),
         )
-        .filter(models.Quiz.student_id == student_id)
-        .group_by(models.Quiz.chapter_id)
-        .subquery("latest_quiz")
+        .join(models.Quiz, models.Progress.quiz_id == models.Quiz.quiz_id)
+        .filter(
+            models.Progress.student_id == student_id,
+            models.Progress.chapter_id.isnot(None),
+        )
+        .group_by(models.Progress.chapter_id)
+        .subquery("latest_progress")
     )
 
-    # Join this with the quizzes and chapters table
     results = (
         db.query(
             models.Chapter.chapter_id,
             models.Chapter.chapter_name,
-            func.avg(models.Quiz.score).label("avg_score"),
+            func.avg(models.Progress.accuracy).label("avg_score"),
         )
         .join(
-            latest_quiz_subquery,
-            models.Chapter.chapter_id == latest_quiz_subquery.c.chapter_id,
+            latest_subquery,
+            models.Chapter.chapter_id == latest_subquery.c.chapter_id,
         )
         .join(
-            models.Quiz,
+            models.Progress,
             and_(
-                models.Quiz.student_id == student_id,
-                models.Quiz.chapter_id == models.Chapter.chapter_id,
-                models.Quiz.student_id == student_id,
+                models.Progress.student_id == student_id,
+                models.Progress.chapter_id == models.Chapter.chapter_id,
             ),
         )
         .group_by(
             models.Chapter.chapter_id,
             models.Chapter.chapter_name,
-            latest_quiz_subquery.c.last_quiz_date,
+            latest_subquery.c.last_quiz_date,
         )
-        .order_by(desc(latest_quiz_subquery.c.last_quiz_date))
+        .order_by(desc(latest_subquery.c.last_quiz_date))
         .limit(6)
         .all()
     )
@@ -83,13 +85,10 @@ def get_topic_performance(student_id: int, db: Session) -> List[Dict[str, Any]]:
     if not results:
         return []
 
-    # Build the final data structure
     topic_data = []
     for chapter_id, chapter_name, avg_score in results:
-        # Create a shorter name for the chart label
         words = chapter_name.replace(" and ", " & ").split()
         short_name = " ".join(words[:3]) if len(words) > 3 else chapter_name
-
         topic_data.append(
             {
                 "name": short_name,
@@ -103,7 +102,7 @@ def get_topic_performance(student_id: int, db: Session) -> List[Dict[str, Any]]:
 
 def get_weekly_trend(student_id: int, db: Session) -> List[Dict[str, Any]]:
     """Get performance trend for last 7 days"""
-    today = datetime.now().date()
+    today = datetime.utcnow().date()
     weekly_data = []
 
     for i in range(6, -1, -1):  # Last 7 days
@@ -219,7 +218,7 @@ def get_areas_from_progress(student_id: int, db: Session) -> tuple:
 
 
 def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get recent quizzes and activity"""
+    """Get recent quizzes and mock tests."""
     recent_quizzes = (
         db.query(models.Quiz)
         .filter(models.Quiz.student_id == student_id)
@@ -230,24 +229,31 @@ def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
 
     activities = []
     for quiz in recent_quizzes:
-        # Get chapter name
-        chapter = db.query(models.Chapter).filter_by(chapter_id=quiz.chapter_id).first()
-
-        # Return ISO date string
         date_str = quiz.created_at.date().isoformat() if quiz.created_at else None
 
-        # Calculate time taken
         if quiz.started_at and quiz.ended_at:
             duration = (quiz.ended_at - quiz.started_at).total_seconds()
             time_str = f"{int(duration)}s"
         else:
             time_str = "N/A"
 
+        if quiz.chapter_id is not None:
+            chapter = db.query(models.Chapter).filter_by(chapter_id=quiz.chapter_id).first()
+            label = f"Quiz: {chapter.chapter_name if chapter else 'Chapter ' + str(quiz.chapter_id)}"
+        else:
+            ch_count = (
+                db.query(func.count(func.distinct(models.Progress.chapter_id)))
+                .filter(models.Progress.quiz_id == quiz.quiz_id)
+                .scalar()
+                or 0
+            )
+            label = f"Mock Test ({ch_count} chapters)" if ch_count else "Mock Test"
+
         activities.append(
             {
-                "activity": f"Quiz: {chapter.chapter_name if chapter else 'Unknown'}",
+                "activity": label,
                 "date": date_str,
-                "score": round(float(quiz.score), 0) if quiz.score else None,
+                "score": round(float(quiz.score), 0) if quiz.score is not None else None,
                 "time": time_str,
             }
         )

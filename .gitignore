@@ -1,5 +1,7 @@
 node_modules/
 venv/
+install/
+-/
 __pycache__/
 .env
 *.pyc
