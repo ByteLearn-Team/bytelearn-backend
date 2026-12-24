@@ -541,6 +541,7 @@ class DoubtIn(BaseModel):
     question: str = Field(min_length=2, max_length=600)
     section: str | None = None
     user_id: int | None = None
+    history: list[dict] = Field(default_factory=list, max_length=12)
 
 
 class QuizIn(BaseModel):
@@ -1555,7 +1556,22 @@ def ask_doubt(
     if not ch:
         raise HTTPException(status_code=404, detail="Chapter not found.")
 
-    passages = _rank_passages(db, q.chapter_id, q.question, ch["chapter_name"], limit_n=6)
+    # Build clean conversational history (last 6 turns) for natural follow-up continuity
+    recent_turns: list[dict] = []
+    for h in (q.history or [])[-6:]:
+        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
+            txt = h["content"].strip()[:500]
+            if txt:
+                recent_turns.append({"role": h["role"], "content": txt})
+
+    # For short follow-ups ("why?", "explain simpler", "example?"), include previous user question in retrieval
+    retrieval_query = q.question
+    if len(_tokenize(q.question)) <= 2 and recent_turns:
+        prev_user = next((t["content"] for t in reversed(recent_turns) if t["role"] == "user"), "")
+        if prev_user:
+            retrieval_query = f"{prev_user} {q.question}"
+
+    passages = _rank_passages(db, q.chapter_id, retrieval_query, ch["chapter_name"], limit_n=6)
     # Always keep the selected chapter's identity & context available for broad chapter questions
     # (e.g. "tell me about this chapter", "stages of evolution", "key formulas").
     if not passages:
@@ -1590,12 +1606,14 @@ def ask_doubt(
                 "Otherwise, answer clearly and naturally like a great tutor in under 130 words using the provided NCERT excerpts. "
                 "If the student's question belongs to a DIFFERENT chapter than the one they're currently in, answer it helpfully "
                 "and naturally mention which chapter they can read for more details. "
+                "Use 'conversation_history' naturally to understand follow-ups like 'that', 'they', 'explain simpler', or 'give an example'. "
                 "Do NOT start your reply with 'Note:' or robotic disclaimers. "
                 'Return {"kind":"ncert","answer":"...","sources":[0,1]} using zero-based indexes of excerpts you actually used.'
             ),
             {
                 "question": q.question,
                 "current_chapter": ch["chapter_name"],
+                "conversation_history": recent_turns,
                 "excerpts": [f"{p['chapter']} (p.{p['page']}): {p['sentence']}" for p in passages],
             },
         )
@@ -1628,10 +1646,11 @@ def ask_doubt(
                 "If it is a greeting, farewell, thanks, or small talk (e.g. hi, bonjour, hola, namaste, bye, how are you, who are you), "
                 'reply warmly in 1-2 short sentences and return {"kind":"chat","answer":"..."}. '
                 "Otherwise answer the NEET science question clearly and naturally in under 120 words. "
+                "Use 'conversation_history' naturally to understand follow-ups. "
                 "Do NOT start with 'Note:' or robotic disclaimers. "
                 'Return {"kind":"general","answer":"..."}.'
             ),
-            {"question": q.question, "current_chapter": ch["chapter_name"]},
+            {"question": q.question, "current_chapter": ch["chapter_name"], "conversation_history": recent_turns},
         )
         if isinstance(data.get("answer"), str) and data["answer"].strip():
             ai_answer = data["answer"].strip()
