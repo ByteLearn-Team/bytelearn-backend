@@ -531,7 +531,7 @@ class ProfileIn(BaseModel):
     name: str = Field(min_length=1, max_length=35, pattern=r"^[^<>\x00-\x1f]+$")
     profile_picture: str | None = Field(
         None,
-        max_length=2000000,
+        max_length=3000000,
         pattern=r"^data:image/(jpeg|png|webp|gif);base64,[a-zA-Z0-9+/=]+$",
     )
 
@@ -756,7 +756,8 @@ def update_profile(
     if not user:
         raise HTTPException(status_code=404, detail="Account not found.")
     user.name = name
-    if data.profile_picture is not None:
+    # Allow both setting a new photo and clearing an existing photo when user clicks Remove.
+    if "profile_picture" in data.model_fields_set:
         user.profile_picture = data.profile_picture
     db.commit()
     return _public_student(user)
