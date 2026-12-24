@@ -1581,6 +1581,10 @@ def _extract_candidate_facts(db: Session, ch: dict, max_facts: int = 80) -> list
                 {
                     "chapter_id": ch["chapter_id"],
                     "chapter_name": ch["chapter_name"],
+                    "subject_name": next(
+                        (s["subject_name"] for s in (_SUBJECTS_CACHE or []) if s["subject_id"] == ch["subject_id"]),
+                        "",
+                    ),
                     "page": chunk["page"],
                     "fact": sent,
                     "context": chunk["text"][:450].strip(),
@@ -1742,56 +1746,36 @@ def _build_quiz_response(q: QuizIn, uid: int, db: Session, is_mock: bool = False
             detail="Not enough textbook content found to build a quiz for this selection.",
         )
 
-    # Upgrade batches of 5 with Groq AI NEET-standard MCQs (more reliable JSON & deeper difficulty)
+    # Upgrade batches of 5 with Groq AI NEET-standard MCQs (no prefixes, subject-aware rigor, 1 retry for misses)
     quiz_prompt = (
-        "You are an expert NTA NEET-UG question paper setter. "
-        "For each indexed NCERT item (with 'fact' and 'context'), craft ONE high-difficulty, "
-        "conceptual, NCERT-grounded NEET MCQ. Do NOT create fill-in-the-blank or simple recall stems. "
-        "Vary styles naturally: conceptual/application, 'Which of the following is NOT correct?', "
-        "Assertion-Reason, Statement I & Statement II, or formula/numerical reasoning (for Physics/Chemistry). "
-        "Write 4 closely matched, plausible, same-domain distractors of similar length and style so the "
-        "correct answer is NOT obvious. Put the CORRECT option FIRST in 'options'. "
-        "Include 'anchor': a short exact phrase (4-80 chars) copied verbatim from the provided 'fact' or 'context' "
-        "that proves the correct answer. Include 'explanation': a crisp 1-2 sentence NEET-level rationale "
-        "explaining why the correct option is right (and key trap if relevant). "
+        "You are a senior NTA NEET-UG paper setter crafting an authentic medical entrance exam. "
+        "For each indexed NCERT item (with 'subject', 'chapter', 'fact', and 'context'), write ONE "
+        "rigorous, exam-standard NEET MCQ strictly grounded in the NCERT concept. "
+        "NEVER write fill-in-the-blank, one-word recall, or 'Complete the statement' questions. "
+        "Match the REAL NEET pattern for each subject:\n"
+        "- Physics: prioritize quantitative/numerical problems, ratio/proportionality comparisons, "
+        "formula manipulation, dimensional analysis, vector/sign traps, and unit-conversion distractors.\n"
+        "- Chemistry: prioritize numerical/stoichiometry problems, reaction mechanisms/products, "
+        "exception/order trends, equilibrium/thermodynamics reasoning, Assertion-Reason, and Statement I & II.\n"
+        "- Biology: prioritize Statement I & Statement II, Assertion-Reason, 'Which of the following is NOT correct?', "
+        "multi-statement selection, and subtle NCERT terminology/exception traps.\n"
+        "All 4 options must be plausible, similar in length/units/style, and challenging so the right answer "
+        "is NOT obvious. Put the CORRECT option FIRST in 'options'. "
+        "Do NOT add any prefix like 'NEET Mock' or 'AI practice' before the question. "
+        "Include 'anchor': a short exact phrase (3-80 chars) copied verbatim from 'fact' or 'context' proving the answer. "
+        "Include 'explanation': a crisp 1-2 sentence NEET-level rationale explaining why the answer is right and the key trap. "
         'Return JSON: {"items":[{"index":0,"question":"...","options":["correct","wrong1","wrong2","wrong3"],'
         '"anchor":"exact NCERT phrase","explanation":"..."}]}.'
     )
     if is_mock:
         quiz_prompt += (
-            " This is a formal NEET MOCK TEST — target real NEET-UG exam rigor. "
-            "Include at least 1-2 Assertion-Reason or Statement I / Statement II items per batch "
-            "where appropriate, and avoid trivial definitions."
+            " This is a formal NEET-UG MOCK TEST: include at least 2 Assertion-Reason, "
+            "Statement I/II, or multi-step numerical/application items per batch."
         )
 
-    ai_count = 0
-    last_status = ""
-    batch_size = 5
-    for start in range(0, len(quiz), batch_size):
-        batch = quiz[start : start + batch_size]
-        batch_facts = selected_facts[start : start + batch_size]
-        data, status = _groq_json(
-            db,
-            quiz_prompt,
-            [
-                {
-                    "index": i,
-                    "chapter": f["chapter_name"],
-                    "fact": f["fact"],
-                    "context": f.get("context", f["fact"]),
-                }
-                for i, f in enumerate(batch_facts)
-            ],
-        )
-        if status != "ok":
-            last_status = status
-            break
-        items = data.get("items")
-        if not isinstance(items, list):
-            last_status = "AI questions not validated"
-            break
-        used = set()
-        for item in items:
+    def _apply_ai_items(items_list, batch, batch_facts, used_set):
+        added = 0
+        for item in items_list:
             if not isinstance(item, dict):
                 continue
             i = item.get("index")
@@ -1799,26 +1783,34 @@ def _build_quiz_response(q: QuizIn, uid: int, db: Session, is_mock: bool = False
             choices = item.get("options")
             anchor = item.get("anchor")
             rationale = item.get("explanation")
-            if type(i) is not int or not 0 <= i < len(batch) or i in used:
+            if type(i) is not int or not 0 <= i < len(batch) or i in used_set:
                 continue
             if not isinstance(stem, str):
                 continue
-            stem_clean = stem.strip()
-            if not 20 <= len(stem_clean) <= 650:
+            stem_clean = re.sub(
+                r"^(?:NEET\s*Mock|AI\s*NEET|AI\s*practice|NCERT\s*Mock)\s*[·:\-–—]\s*",
+                "",
+                stem.strip(),
+                flags=re.I,
+            ).strip()
+            if not 20 <= len(stem_clean) <= 750:
                 continue
-            if re.search(r"\b(blank|fill in|complete the sentence|noun|verb|adjective|passage)\b|___", stem_clean, re.I):
+            if re.search(
+                r"\b(blank|fill in|complete the sentence|complete the ncert statement|noun|verb|adjective|passage)\b|___",
+                stem_clean,
+                re.I,
+            ):
                 continue
             if (
                 not isinstance(choices, list)
                 or len(choices) != 4
-                or not all(isinstance(x, str) and 0 < len(x.strip()) <= 180 for x in choices)
+                or not all(isinstance(x, str) and 0 < len(x.strip()) <= 200 for x in choices)
             ):
                 continue
             opts = [x.strip() for x in choices]
             lower_opts = [x.casefold() for x in opts]
             if len(set(lower_opts)) != 4:
                 continue
-            # Reject lazy filler options unless it's a Statement / Assertion-Reason stem
             is_compound_stem = bool(
                 re.search(r"\b(statement\s*i|assertion|reason)\b", stem_clean, re.I)
             )
@@ -1826,30 +1818,63 @@ def _build_quiz_response(q: QuizIn, uid: int, db: Session, is_mock: bool = False
                 x in ("all of the above", "none of the above") for x in lower_opts
             ):
                 continue
-            # Reject answer leaking directly inside a simple question stem
             if not is_compound_stem and len(lower_opts[0]) >= 6 and lower_opts[0] in stem_clean.casefold():
                 continue
-            # Grounding check: verify anchor phrase is supported by the NCERT fact/context
             source_blob = f"{batch_facts[i]['fact']} {batch_facts[i].get('context', '')}"
             if isinstance(anchor, str) and anchor.strip():
                 if not _anchor_supported(anchor, source_blob):
                     continue
             correct = opts[0]
             random.shuffle(opts)
-            label = "NEET Mock · " if is_mock else "AI NEET · "
             explanation_text = (
                 f"{rationale.strip()} — NCERT · {batch_facts[i]['chapter_name']}"
-                if isinstance(rationale, str) and 15 <= len(rationale.strip()) <= 450
+                if isinstance(rationale, str) and 15 <= len(rationale.strip()) <= 500
                 else f"{batch_facts[i]['fact']} — NCERT · {batch_facts[i]['chapter_name']}"
             )
             batch[i].update(
-                question=label + html.escape(stem_clean),
+                question=html.escape(stem_clean),
                 options=[html.escape(x) for x in opts],
                 correct_answer="ABCD"[opts.index(correct)],
                 explanation=html.escape(explanation_text),
             )
-            used.add(i)
-            ai_count += 1
+            used_set.add(i)
+            added += 1
+        return added
+
+    ai_count = 0
+    last_status = ""
+    batch_size = 5
+    for start in range(0, len(quiz), batch_size):
+        batch = quiz[start : start + batch_size]
+        batch_facts = selected_facts[start : start + batch_size]
+        used: set[int] = set()
+        payload = [
+            {
+                "index": i,
+                "subject": f.get("subject_name", ""),
+                "chapter": f["chapter_name"],
+                "fact": f["fact"],
+                "context": f.get("context", f["fact"]),
+            }
+            for i, f in enumerate(batch_facts)
+        ]
+        data, status = _groq_json(db, quiz_prompt, payload)
+        if status != "ok":
+            last_status = status
+            break
+        items = data.get("items")
+        if isinstance(items, list):
+            ai_count += _apply_ai_items(items, batch, batch_facts, used)
+        # Retry once for any indices in the batch that failed validation or were skipped
+        missing = [i for i in range(len(batch)) if i not in used]
+        if missing:
+            retry_payload = [payload[i] for i in missing]
+            data2, status2 = _groq_json(db, quiz_prompt, retry_payload)
+            if status2 == "ok" and isinstance(data2.get("items"), list):
+                ai_count += _apply_ai_items(data2["items"], batch, batch_facts, used)
+        if not used and not isinstance(items, list):
+            last_status = "AI questions not validated"
+            break
 
     ticket = secrets.token_urlsafe(24)
     now = time.time()
@@ -1932,10 +1957,22 @@ def save_quiz_result(
         raise HTTPException(status_code=400, detail="Invalid answers.")
 
     groups: dict[int | None, list[bool]] = defaultdict(list)
+    total_correct = 0
+    total_wrong = 0
+    total_unanswered = 0
     for item, ans in zip(items, data.user_answers):
-        groups[item.get("chapter_id")].append(ans == "ABCD".index(item["correct_answer"]))
+        is_right = ans is not None and ans == "ABCD".index(item["correct_answer"])
+        if ans is None:
+            total_unanswered += 1
+        elif is_right:
+            total_correct += 1
+        else:
+            total_wrong += 1
+        groups[item.get("chapter_id")].append(is_right)
 
-    total_correct = sum(sum(v) for v in groups.values())
+    # Official NTA NEET-UG marking scheme: +4 correct, -1 incorrect, 0 unanswered
+    max_marks = 4 * len(items)
+    marks_obtained = 4 * total_correct - 1 * total_wrong
     score = round(100.0 * total_correct / len(items), 2)
     now = datetime.utcnow()
     single_cid = next(iter(groups)) if len(groups) == 1 else None
@@ -1988,6 +2025,10 @@ def save_quiz_result(
         "score": score,
         "quiz_id": quiz_row.quiz_id,
         "correct_count": total_correct,
+        "wrong_count": total_wrong,
+        "unanswered_count": total_unanswered,
+        "marks_obtained": marks_obtained,
+        "max_marks": max_marks,
         "total_questions": len(items),
         "results": graded_items,
     }

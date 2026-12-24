@@ -218,12 +218,12 @@ def get_areas_from_progress(student_id: int, db: Session) -> tuple:
 
 
 def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
-    """Get recent quizzes and mock tests."""
+    """Get recent quizzes and mock tests clearly tagged by type."""
     recent_quizzes = (
         db.query(models.Quiz)
         .filter(models.Quiz.student_id == student_id)
         .order_by(desc(models.Quiz.created_at))
-        .limit(5)
+        .limit(8)
         .all()
     )
 
@@ -239,7 +239,8 @@ def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
 
         if quiz.chapter_id is not None:
             chapter = db.query(models.Chapter).filter_by(chapter_id=quiz.chapter_id).first()
-            label = f"Quiz: {chapter.chapter_name if chapter else 'Chapter ' + str(quiz.chapter_id)}"
+            label = chapter.chapter_name if chapter else f"Chapter {quiz.chapter_id}"
+            kind = "quiz"
         else:
             ch_count = (
                 db.query(func.count(func.distinct(models.Progress.chapter_id)))
@@ -247,10 +248,12 @@ def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
                 .scalar()
                 or 0
             )
-            label = f"Mock Test ({ch_count} chapters)" if ch_count else "Mock Test"
+            label = f"Full Mock Test ({ch_count} chapters)" if ch_count else "Full Mock Test"
+            kind = "mock"
 
         activities.append(
             {
+                "type": kind,
                 "activity": label,
                 "date": date_str,
                 "score": round(float(quiz.score), 0) if quiz.score is not None else None,
@@ -264,36 +267,39 @@ def get_recent_activity(student_id: int, db: Session) -> List[Dict[str, Any]]:
 def generate_suggestions_from_progress(
     student_id: int, avg_time: float, db: Session
 ) -> List[Dict[str, str]]:
-    """Generate personalized study suggestions based on progress table data."""
+    """Generate deduplicated, personalized study suggestions from chapter-level accuracy."""
     suggestions = []
 
-    # Get weak areas from progress table
-    progress_records = (
-        db.query(models.Progress)
-        .filter(models.Progress.student_id == student_id, models.Progress.accuracy < 80)
-        .order_by(models.Progress.accuracy)
-        .limit(2)
+    # Group by chapter_id using average accuracy so the SAME chapter never appears twice.
+    chapter_avgs = (
+        db.query(
+            models.Progress.chapter_id,
+            func.avg(models.Progress.accuracy).label("avg_acc"),
+        )
+        .filter(
+            models.Progress.student_id == student_id,
+            models.Progress.chapter_id.isnot(None),
+        )
+        .group_by(models.Progress.chapter_id)
         .all()
     )
 
-    # Suggestions based on weak areas
-    for progress in progress_records:
-        chapter = (
-            db.query(models.Chapter).filter_by(chapter_id=progress.chapter_id).first()
-        )
-        chapter_name = (
-            chapter.chapter_name if chapter else f"Chapter {progress.chapter_id}"
-        )
+    weak_rows = sorted(
+        [(cid, float(acc)) for cid, acc in chapter_avgs if acc is not None and float(acc) < 80],
+        key=lambda pair: pair[1],
+    )[:2]
 
+    for cid, acc in weak_rows:
+        chapter = db.query(models.Chapter).filter_by(chapter_id=cid).first()
+        chapter_name = chapter.chapter_name if chapter else f"Chapter {cid}"
         suggestions.append(
             {
                 "title": f"Focus on {chapter_name}",
-                "detail": f"Current accuracy: {float(progress.accuracy):.1f}%. Practice 10 MCQs daily and review concepts thoroughly.",
+                "detail": f"Average accuracy: {acc:.1f}%. Practice 10 NEET MCQs daily and revise NCERT notes.",
             }
         )
 
-    # Suggestion based on speed
-    if avg_time > 180:  # More than 3 minutes per quiz
+    if avg_time > 180:
         suggestions.append(
             {
                 "title": "Improve quiz speed",
@@ -301,34 +307,21 @@ def generate_suggestions_from_progress(
             }
         )
 
-    # Get strong areas for motivation
-    strong_progress = (
-        db.query(models.Progress)
-        .filter(
-            models.Progress.student_id == student_id, models.Progress.accuracy >= 80
-        )
-        .order_by(desc(models.Progress.accuracy))
-        .first()
+    strong_rows = sorted(
+        [(cid, float(acc)) for cid, acc in chapter_avgs if acc is not None and float(acc) >= 80],
+        key=lambda pair: -pair[1],
     )
-
-    if strong_progress and len(suggestions) < 3:
-        chapter = (
-            db.query(models.Chapter)
-            .filter_by(chapter_id=strong_progress.chapter_id)
-            .first()
-        )
-        chapter_name = (
-            chapter.chapter_name if chapter else f"Chapter {strong_progress.chapter_id}"
-        )
-
+    if strong_rows and len(suggestions) < 3:
+        cid, acc = strong_rows[0]
+        chapter = db.query(models.Chapter).filter_by(chapter_id=cid).first()
+        chapter_name = chapter.chapter_name if chapter else f"Chapter {cid}"
         suggestions.append(
             {
                 "title": f"Maintain excellence in {chapter_name}",
-                "detail": f"Outstanding {float(strong_progress.accuracy):.1f}% accuracy! Keep revising to retain mastery.",
+                "detail": f"Strong {acc:.1f}% average accuracy! Keep revising to retain mastery.",
             }
         )
 
-    # General suggestion if no specific areas
     if not suggestions:
         suggestions.append(
             {
@@ -337,7 +330,7 @@ def generate_suggestions_from_progress(
             }
         )
 
-    return suggestions[:3]  # Return max 3 suggestions
+    return suggestions[:3]
 
 
 def get_student_statistics(student_id: int, db: Session):
@@ -412,6 +405,9 @@ def get_student_statistics(student_id: int, db: Session):
     # Generate personalized suggestions based on progress data
     suggestions = generate_suggestions_from_progress(student_id, avg_time, db)
 
+    mock_count = sum(1 for q in quizzes if q.chapter_id is None)
+    chapter_quiz_count = quiz_count - mock_count
+
     return {
         "student_id": student_id,
         "summary": {
@@ -422,6 +418,8 @@ def get_student_statistics(student_id: int, db: Session):
         },
         "performance": {
             "quizzes_completed": quiz_count,
+            "chapter_quizzes_completed": chapter_quiz_count,
+            "mock_tests_completed": mock_count,
             "average_score": round(avg_score, 1),
             "best_score": round(best_score, 1),
             "avg_time_per_quiz": round(avg_time, 0),
@@ -432,5 +430,7 @@ def get_student_statistics(student_id: int, db: Session):
         "strong_areas": strong_areas,
         "weak_areas": weak_areas,
         "recent_activity": recent_activity,
+        "quiz_activity": [a for a in recent_activity if a.get("type") == "quiz"],
+        "mock_activity": [a for a in recent_activity if a.get("type") == "mock"],
         "suggestions": suggestions,
     }
