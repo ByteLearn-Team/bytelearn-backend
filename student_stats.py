@@ -407,6 +407,16 @@ def get_student_statistics(student_id: int, db: Session):
 
     mock_count = sum(1 for q in quizzes if q.chapter_id is None)
     chapter_quiz_count = quiz_count - mock_count
+    chapters_practiced = (
+        db.query(func.count(func.distinct(models.Progress.chapter_id)))
+        .filter(
+            models.Progress.student_id == student_id,
+            models.Progress.chapter_id.isnot(None),
+        )
+        .scalar()
+        or 0
+    )
+    total_chapters = db.query(func.count(models.Chapter.chapter_id)).scalar() or 79
 
     return {
         "student_id": student_id,
@@ -415,6 +425,9 @@ def get_student_statistics(student_id: int, db: Session):
             "average_score": round(avg_score, 1),
             "avg_quiz_time": round(avg_time, 0),
             "doubt_resolution_rate": round(doubt_resolution_rate, 0),
+            "doubts_asked": doubt_count,
+            "chapters_practiced": chapters_practiced,
+            "total_chapters": total_chapters,
         },
         "performance": {
             "quizzes_completed": quiz_count,
