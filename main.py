@@ -1556,78 +1556,92 @@ def ask_doubt(
         raise HTTPException(status_code=404, detail="Chapter not found.")
 
     passages = _rank_passages(db, q.chapter_id, q.question, ch["chapter_name"], limit_n=6)
+    # Always keep the selected chapter's identity & context available for broad chapter questions
+    # (e.g. "tell me about this chapter", "stages of evolution", "key formulas").
+    if not passages:
+        ch_chunks = _fetch_chapter_chunks(db, q.chapter_id)
+        for c in ch_chunks[:5]:
+            snippet = (c.get("text") or "").strip()[:360]
+            if snippet:
+                passages.append(
+                    {
+                        "cid": c["cid"],
+                        "chapter": ch["chapter_name"],
+                        "page": c["page"],
+                        "sentence": snippet,
+                    }
+                )
+        from_fallback_chapter = True
+    else:
+        from_fallback_chapter = False
+
     ai_answer = ""
-    mode = ""
-    chosen_sources = passages[:3]
+    mode = "BytLearn"
+    chosen_sources = [] if from_fallback_chapter else passages[:3]
 
     if passages:
         data, status = _groq_json(
             db,
             (
-                "You are BytLearn, a friendly NCERT NEET study tutor. "
+                f"You are BytLearn, a warm, knowledgeable NEET study tutor currently helping a student inside the chapter '{ch['chapter_name']}'. "
                 "First decide what the student sent (in ANY language, idiom, or phrasing): "
                 "if it is just a greeting, farewell, thanks, or casual chat (e.g. hi, bonjour, hola, namaste, bye, who are you), "
                 'reply warmly in 1-2 short sentences and return {"kind":"chat","answer":"...","sources":[]}. '
-                "Otherwise, answer the NCERT/NEET question clearly in under 120 words, "
-                "grounded ONLY in the provided textbook excerpts, and explain why simply. "
-                'Return {"kind":"ncert","answer":"...","sources":[0,1]} using zero-based indexes of excerpts you used.'
+                "Otherwise, answer clearly and naturally like a great tutor in under 130 words using the provided NCERT excerpts. "
+                "If the student's question belongs to a DIFFERENT chapter than the one they're currently in, answer it helpfully "
+                "and naturally mention which chapter they can read for more details. "
+                "Do NOT start your reply with 'Note:' or robotic disclaimers. "
+                'Return {"kind":"ncert","answer":"...","sources":[0,1]} using zero-based indexes of excerpts you actually used.'
             ),
             {
                 "question": q.question,
-                "chapter": ch["chapter_name"],
+                "current_chapter": ch["chapter_name"],
                 "excerpts": [f"{p['chapter']} (p.{p['page']}): {p['sentence']}" for p in passages],
             },
         )
         if isinstance(data.get("answer"), str) and data["answer"].strip():
             ai_answer = data["answer"].strip()
             if data.get("kind") == "chat":
-                return {"answer": ai_answer, "sources": [], "mode": "BytLearn Tutor", "reference": ""}
+                return {"answer": ai_answer, "sources": [], "mode": "BytLearn", "reference": ""}
             ids = data.get("sources")
             if isinstance(ids, list) and all(isinstance(i, int) and 0 <= i < len(passages) for i in ids):
                 chosen_sources = [passages[i] for i in dict.fromkeys(ids)][:3]
-            mode = "BytLearn AI"
+            mode = "BytLearn"
         else:
             ai_answer = passages[0]["sentence"]
             chosen_sources = passages[:1]
-            mode = f"NCERT excerpts · {status}"
+            mode = "BytLearn"
 
-        # Explicitly tell the student when the best-matching evidence belongs to another chapter.
+        # If all cited excerpts come from another chapter in the same subject, mention that gently.
         if chosen_sources and all(s["cid"] != q.chapter_id for s in chosen_sources):
             top = chosen_sources[0]
             ai_answer = (
-                f"Note: This belongs to **{top['chapter']}** (NCERT p. {top['page']}), "
-                f"not {ch['chapter_name']}.\n\n" + ai_answer
+                f"{ai_answer}\n\n"
+                f"You can explore this further in **{top['chapter']}** (NCERT p. {top['page']})."
             )
     else:
         data, status = _groq_json(
             db,
             (
-                "You are BytLearn, a friendly NCERT NEET study tutor. "
+                f"You are BytLearn, a warm NEET study tutor inside the chapter '{ch['chapter_name']}'. "
                 "Understand the student's message in ANY language, idiom, or casual phrasing. "
                 "If it is a greeting, farewell, thanks, or small talk (e.g. hi, bonjour, hola, namaste, bye, how are you, who are you), "
                 'reply warmly in 1-2 short sentences and return {"kind":"chat","answer":"..."}. '
-                "Otherwise, no exact textbook passage was retrieved for this question: "
-                "answer the NEET science question accurately in under 110 words in simple language, "
-                "and remind the student to verify against the NCERT chapter. "
+                "Otherwise answer the NEET science question clearly and naturally in under 120 words. "
+                "Do NOT start with 'Note:' or robotic disclaimers. "
                 'Return {"kind":"general","answer":"..."}.'
             ),
-            {"question": q.question, "chapter": ch["chapter_name"]},
+            {"question": q.question, "current_chapter": ch["chapter_name"]},
         )
         if isinstance(data.get("answer"), str) and data["answer"].strip():
-            if data.get("kind") == "chat":
-                return {"answer": data["answer"].strip(), "sources": [], "mode": "BytLearn Tutor", "reference": ""}
-            ai_answer = (
-                "Note: No exact passage matched in this chapter's NCERT text, so here is a general explanation — "
-                "please cross-check with your NCERT textbook.\n\n"
-                + data["answer"].strip()
-            )
+            ai_answer = data["answer"].strip()
             chosen_sources = []
-            mode = "General AI (not from NCERT excerpt)"
+            mode = "BytLearn"
         else:
             return {
-                "answer": "I couldn't find matching NCERT excerpts for that question. Try adding a specific concept or keyword.",
+                "answer": "I couldn't get a response right now. Please try asking again in a moment.",
                 "sources": [],
-                "mode": status or "No matching text",
+                "mode": "BytLearn",
                 "reference": "",
             }
 
