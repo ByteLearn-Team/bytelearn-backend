@@ -140,7 +140,8 @@ def health(db: Session = Depends(get_db)):
             "database": "postgresql" if IS_POSTGRES else "sqlite",
             "chapters": chapters_count,
             "students": students_count,
-            "mail_configured": _mail_mode() in ("smtp", "local"),
+            "mail_configured": _mail_mode() in ("brevo", "resend", "webhook", "smtp", "local"),
+            "mail_provider": _mail_mode(),
             "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
         }
     except Exception as exc:
@@ -235,24 +236,128 @@ def _verify_password(plain: str, stored_hash: str, db: Session, user: models.Stu
 
 def _mail_mode() -> str:
     explicit = os.getenv("BYTLEARN_MAIL", "").strip().lower()
-    if explicit:
-        return explicit
-    if os.getenv("SMTP_USER", "").strip() and os.getenv("SMTP_PASSWORD", "").strip():
+    if explicit == "local":
+        return "local"
+    if os.getenv("BREVO_API_KEY", "").strip():
+        return "brevo"
+    if os.getenv("RESEND_API_KEY", "").strip():
+        return "resend"
+    if os.getenv("MAIL_WEBHOOK_URL", "").strip():
+        return "webhook"
+    if explicit == "smtp":
+        return "smtp"
+    if not explicit and os.getenv("SMTP_USER", "").strip() and os.getenv("SMTP_PASSWORD", "").strip():
         return "smtp"
     return "off"
 
 
+def _clear_rate_limit(db: Session, bucket: str):
+    db.query(RateLimit).filter_by(bucket=bucket).delete()
+    db.commit()
+
+
 def _deliver_otp(email: str, code: str, purpose: str):
     mode = _mail_mode()
+    subject = "BytLearn verification code"
+    body_text = f"Your BytLearn {purpose} code is {code}. It expires in 10 minutes."
+
     if mode == "local":
         STATE.mkdir(exist_ok=True, parents=True)
         (STATE / "last-otp.txt").write_text(f"{purpose} {email} {code}", encoding="utf-8")
         return
+
+    if mode == "brevo":
+        api_key = os.getenv("BREVO_API_KEY", "").strip()
+        from_email = (
+            os.getenv("BREVO_FROM_EMAIL")
+            or os.getenv("MAIL_FROM")
+            or os.getenv("SMTP_USER")
+            or ""
+        ).strip()
+        if not from_email:
+            raise HTTPException(
+                status_code=503,
+                detail="Set BREVO_FROM_EMAIL to your verified Brevo sender address.",
+            )
+        try:
+            res = httpx.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={"api-key": api_key, "Content-Type": "application/json"},
+                json={
+                    "sender": {"name": "BytLearn", "email": from_email},
+                    "to": [{"email": email}],
+                    "subject": subject,
+                    "textContent": body_text,
+                },
+                timeout=15.0,
+            )
+            if res.status_code >= 400:
+                print(f"[MAIL] Brevo HTTP {res.status_code}: {res.text[:200]}", flush=True)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Brevo email failed (HTTP {res.status_code}). Check BREVO_API_KEY and BREVO_FROM_EMAIL.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            print(f"[MAIL] Brevo error: {type(exc).__name__}", flush=True)
+            raise HTTPException(status_code=503, detail="Could not send email via Brevo.") from exc
+
+    if mode == "resend":
+        api_key = os.getenv("RESEND_API_KEY", "").strip()
+        from_email = (
+            os.getenv("RESEND_FROM_EMAIL")
+            or os.getenv("MAIL_FROM")
+            or "onboarding@resend.dev"
+        ).strip()
+        try:
+            res = httpx.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"from": from_email, "to": [email], "subject": subject, "text": body_text},
+                timeout=15.0,
+            )
+            if res.status_code >= 400:
+                print(f"[MAIL] Resend HTTP {res.status_code}: {res.text[:200]}", flush=True)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Resend email failed (HTTP {res.status_code}). Check RESEND_API_KEY and sender domain.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            print(f"[MAIL] Resend error: {type(exc).__name__}", flush=True)
+            raise HTTPException(status_code=503, detail="Could not send email via Resend.") from exc
+
+    if mode == "webhook":
+        webhook_url = os.getenv("MAIL_WEBHOOK_URL", "").strip()
+        payload = {"to": email, "subject": subject, "text": body_text, "purpose": purpose}
+        secret = os.getenv("MAIL_WEBHOOK_SECRET", "").strip()
+        if secret:
+            payload["secret"] = secret
+        try:
+            res = httpx.post(webhook_url, json=payload, follow_redirects=True, timeout=15.0)
+            if res.status_code >= 400:
+                print(f"[MAIL] Webhook HTTP {res.status_code}", flush=True)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Email webhook failed (HTTP {res.status_code}).",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            print(f"[MAIL] Webhook error: {type(exc).__name__}", flush=True)
+            raise HTTPException(status_code=503, detail="Could not send email via webhook.") from exc
+
     if mode != "smtp":
         raise HTTPException(
             status_code=503,
-            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASSWORD on Render.",
+            detail="Email delivery is not configured. Set BREVO_API_KEY, RESEND_API_KEY, or MAIL_WEBHOOK_URL on Render.",
         )
+
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
     smtp_port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
     smtp_user = os.getenv("SMTP_USER", "").strip()
@@ -260,7 +365,7 @@ def _deliver_otp(email: str, code: str, purpose: str):
     if not smtp_user or not smtp_password:
         raise HTTPException(
             status_code=503,
-            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASSWORD on Render.",
+            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASSWORD.",
         )
     if smtp_host.lower() == "smtp.gmail.com":
         smtp_password = smtp_password.replace(" ", "")
@@ -268,18 +373,22 @@ def _deliver_otp(email: str, code: str, purpose: str):
         msg = EmailMessage()
         msg["From"] = smtp_user
         msg["To"] = email
-        msg["Subject"] = "BytLearn verification code"
-        msg.set_content(
-            f"Your BytLearn {purpose} code is {code}. It expires in 10 minutes."
-        )
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as smtp:
+        msg["Subject"] = subject
+        msg.set_content(body_text)
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as smtp:
             smtp.starttls(context=ssl.create_default_context())
             smtp.login(smtp_user, smtp_password)
             smtp.send_message(msg)
     except Exception as exc:
+        print(f"[MAIL] SMTP failed ({smtp_host}:{smtp_port}): {type(exc).__name__}: {exc}", flush=True)
+        hint = (
+            " Render Free blocks outbound SMTP ports (25/465/587) — switch to BREVO_API_KEY or MAIL_WEBHOOK_URL (HTTPS)."
+            if os.getenv("RENDER")
+            else ""
+        )
         raise HTTPException(
             status_code=503,
-            detail="Could not send verification email. Check SMTP settings.",
+            detail=f"Could not send verification email ({type(exc).__name__}).{hint}",
         ) from exc
 
 
@@ -427,16 +536,21 @@ def register(data: SignupIn, db: Session = Depends(get_db)):
     name = data.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name is required.")
-    _rate_limit(db, "register:" + email, 1, 45)
     existing = (
         db.query(models.Student)
         .filter(func.lower(models.Student.email) == email)
         .first()
     )
     if existing:
-        raise HTTPException(status_code=409, detail="Already registered.")
+        raise HTTPException(status_code=409, detail="Already registered. Use Login or Forgot Password.")
     pw_hash = _validate_and_hash_password(data.password_hash)
-    return _issue_challenge(db, email, "register", name=name, pw_hash=pw_hash)
+    bucket = "register:" + email
+    _rate_limit(db, bucket, 1, 45)
+    try:
+        return _issue_challenge(db, email, "register", name=name, pw_hash=pw_hash)
+    except HTTPException:
+        _clear_rate_limit(db, bucket)
+        raise
 
 
 @app.post("/send_otp")
@@ -475,14 +589,19 @@ def verify_otp(data: CodeIn, db: Session = Depends(get_db)):
 @app.post("/forgot_password")
 def forgot_password(data: EmailIn, db: Session = Depends(get_db)):
     email = data.address()
-    _rate_limit(db, "forgot:" + email, 1, 45)
+    bucket = "forgot:" + email
+    _rate_limit(db, bucket, 1, 45)
     user = (
         db.query(models.Student)
         .filter(func.lower(models.Student.email) == email)
         .first()
     )
     if user:
-        _issue_challenge(db, email, "reset")
+        try:
+            _issue_challenge(db, email, "reset")
+        except HTTPException:
+            _clear_rate_limit(db, bucket)
+            raise
     return {"message": "If registered, check your email."}
 
 
