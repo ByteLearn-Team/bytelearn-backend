@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bytlearn-backend-banner.svg" alt="BytLearn Backend — NCERT-Grounded FastAPI & RAG Engine for NEET-UG" width="100%" />
+  <img src="assets/bytlearn-backend-banner.svg?v=2" alt="BytLearn Backend — NCERT-Grounded FastAPI &amp; RAG Engine for NEET-UG" width="100%" />
 </p>
 
 <p align="center">
